@@ -14,6 +14,15 @@ blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
 ## Use
 
+Add [zflate](https://crates.io/crates/zflate) to your Rust project with Rust 1.91
+or later. It is a library. The example below runs as `src/main.rs` in a binary project.
+
+```sh
+cargo add zflate@1.0.0
+```
+
+[API documentation](https://docs.rs/zflate/1.0.0/zflate/)
+
 ```rust
 use zflate::{CompressionLevel, Compressor, Decompressor, deflate_compress_bound};
 
