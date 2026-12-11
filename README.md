@@ -18,10 +18,10 @@ Add [zflate](https://crates.io/crates/zflate) to your Rust project with Rust 1.9
 or later. It is a library. The example below runs as `src/main.rs` in a binary project.
 
 ```sh
-cargo add zflate@1.0.0
+cargo add zflate@1.0.1
 ```
 
-[API documentation](https://docs.rs/zflate/1.0.0/zflate/)
+[API documentation](https://docs.rs/zflate/1.0.1/zflate/)
 
 ```rust
 use zflate::{CompressionLevel, Compressor, Decompressor, deflate_compress_bound};
