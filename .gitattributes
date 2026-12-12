@@ -1,0 +1,3 @@
+# Exclude the benchmark helper and test vector generator from language statistics.
+benches/arm-check.sh linguist-detectable=false
+tests/data/make_vectors.py linguist-detectable=false
