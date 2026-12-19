@@ -938,6 +938,50 @@ The search visits candidates in the original order. The compact layout
 remains in use at levels 2–5 and on other architectures. These results
 do not establish a speed change on Arm or for large rolling windows.
 
+### 5.16 CRC32 with 256-bit VPCLMULQDQ
+
+The i5-12600K supports VPCLMULQDQ with AVX2. The 512-bit version needs
+additional AVX-512 features, so this machine used to select the 128-bit
+implementation. `edba26f` adds four 256-bit accumulators and keeps the
+existing 128-bit path for inputs shorter than 128 bytes. The dispatch
+order is AVX-512, AVX2, PCLMULQDQ, then scalar, subject to the required
+features. Both implementations that use VPCLMULQDQ also need PCLMULQDQ.
+
+These are median decimal GB/s on blocks already in memory, including
+CRC setup and reduction. The three functions were called through
+function pointers with a rotating order. After a warm-up, each timed
+round moved the input alignment by three bytes. There were eleven rounds
+on a performance core and seven on an efficiency core. The 65,536-byte
+row covers the maximum uncompressed BGZF block size.
+
+| Core | Bytes | 128-bit | 256-bit | libdeflate 1.27 |
+|---|---:|---:|---:|---:|
+| Performance | 128 | 27.0 | 37.4 | 28.5 |
+| Performance | 1,024 | 35.5 | 67.5 | 69.1 |
+| Performance | 65,536 | 37.2 | 74.2 | 73.3 |
+| Efficiency | 128 | 17.3 | 17.5 | 19.1 |
+| Efficiency | 1,024 | 25.5 | 26.7 | 27.1 |
+| Efficiency | 65,536 | 28.4 | 28.4 | 28.3 |
+
+A separate seven-round test held the Pasta reader at `24ee558` and
+changed only the zflate checkout from `bb773c0` to `edba26f`. Borrowed
+BAM scans, including I/O, validation, flags and MAPQ, took the following
+wall times in ms on the same Linux host as in section 5.15. The serial runs were
+pinned to one performance core. Four workers had six performance cores
+available. The input was warm. All counts and checksums agreed.
+
+| BAM | Serial before | Serial after | Four workers before | Four workers after |
+|---|---:|---:|---:|---:|
+| Illumina | 472.2 | 459.7 | 120.9 | 117.3 |
+| HiFi | 390.7 | 384.6 | 102.6 | 99.6 |
+| ONT | 875.0 | 868.9 | 225.9 | 221.1 |
+
+The end-to-end changes are much smaller than the isolated CRC speedup.
+In particular, the serial ONT difference is under 1% on this machine.
+`cargo bench --bench crc32` exercises each available implementation, and
+`cargo test --release every_crc32_implementation_matches_libdeflate` checks
+short lengths, unaligned data, fold boundaries and incremental updates.
+
 ## 6. Where zflate's lead comes from, and its limits
 
 - **Match-heavy data (x.bam-like BAM, BCF, VCF).** ~95% of decode time is Huffman decoding:
