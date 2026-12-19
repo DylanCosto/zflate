@@ -11,18 +11,23 @@
 //!   pointer, the subtable's bits.
 //! - flags: [`LITERAL`] in bit 31; [`EXCEPTIONAL`] for the rare cases, with
 //!   [`SUBTABLE_POINTER`] or [`END_OF_BLOCK`].
-//! - bits 16 and up: the literal, the length or offset base, the precode symbol, or the
-//!   subtable's start.
+//! - literals use bits 15-30, so their two bytes are adjacent. Test the literal
+//!   flag before `EXCEPTIONAL`. Lengths use the high half for their base or
+//!   share it with a preceding literal. Offsets, precode symbols and subtable
+//!   positions use the high half as before.
 
-/// A literal: bits 16-23 are its value.
+/// A literal. Bits 15-22 are its value, so test this flag before EXCEPTIONAL.
 pub(super) const LITERAL: u32 = 0x8000_0000;
 /// A subtable pointer or the end of the block.
 pub(super) const EXCEPTIONAL: u32 = 0x8000;
 pub(super) const SUBTABLE_POINTER: u32 = 0x4000;
 pub(super) const END_OF_BLOCK: u32 = 0x2000;
-/// With [`LITERAL`]: a second literal, in bits 8-15, follows the first in the entry's bits;
-/// bits 0-7 are both codes' bits. Bits 8-15 then hold no flags.
-pub(super) const PAIR: u32 = 0x4000_0000;
+/// On a length (never exceptional), the same bit indicates a preceding
+/// literal in bits 23-30. The length base then fits in bits 16-22.
+pub(super) const LIT_LENGTH: u32 = 0x2000;
+/// With [`LITERAL`], bits 23-30 hold a second literal. One shift then
+/// extracts both bytes, ready for a little-endian store.
+pub(super) const PAIR: u32 = 0x1000;
 
 pub(super) const PRECODE_TABLEBITS: u32 = 7;
 /// The most bits a literal/length main table has: 12 where it holds literal pairs, which
@@ -73,7 +78,7 @@ pub(super) static LITLEN_RESULTS: [u32; NUM_LITLEN_SYMS] = {
     let mut r = [0; NUM_LITLEN_SYMS];
     let mut sym = 0;
     while sym < 256 {
-        r[sym] = LITERAL | (sym as u32) << 16;
+        r[sym] = LITERAL | (sym as u32) << 15;
         sym += 1;
     }
     r[256] = EXCEPTIONAL | END_OF_BLOCK;
@@ -231,9 +236,16 @@ pub(super) fn build(
     // takes. A pair's slot starts with its first literal's code, so no other pair or
     // subtable pointer ever takes it: the code is prefix-free.
     let mut lits = [(0u32, 0u32); 256];
+    let mut lengths = [(0u32, 0u32); 24];
+    let mut length_start = [0usize; MAX_CODEWORD_LEN as usize + 2];
+    let mut num_lengths = 0;
     let mut lit_start = [0usize; MAX_CODEWORD_LEN as usize + 2];
     let mut num_lits = 0;
     let add_pairs = pairs == Pairs::Add;
+    // The fused length path is tuned for x86. Keep other targets on
+    // literal pairs until we can measure their cost on those CPUs.
+    let add_lengths =
+        add_pairs && cfg!(all(target_arch = "x86_64", not(feature = "force-portable")));
     let mut code = 0u32;
     let mut len = 1;
     let mut count = len_counts[1];
@@ -250,12 +262,18 @@ pub(super) fn build(
             if add_pairs && sym < 256 {
                 lits[num_lits] = (rev, u32::from(sym));
                 num_lits += 1;
+            } else if add_lengths && (257..=280).contains(&sym) {
+                // Bases 3..115 and up to 4 extra bits. The extra bits
+                // follow the two codewords and need not fit in this table.
+                lengths[num_lengths] = (rev, results[usize::from(sym)]);
+                num_lengths += 1;
             }
             code += 1;
         }
         lit_start[len as usize + 1] = num_lits;
+        length_start[len as usize + 1] = num_lengths;
         if add_pairs {
-            add_pairs_of_span(table, &lits, &lit_start, len);
+            add_pairs_of_span(table, &lits, &lit_start, &lengths, &length_start, len);
         }
         if code == 1 << len {
             // That was the last codeword, all ones.
@@ -265,8 +283,9 @@ pub(super) fn build(
                 cur_table_end <<= 1;
                 len += 1;
                 lit_start[len as usize + 1] = num_lits;
+                length_start[len as usize + 1] = num_lengths;
                 if add_pairs {
-                    add_pairs_of_span(table, &lits, &lit_start, len);
+                    add_pairs_of_span(table, &lits, &lit_start, &lengths, &length_start, len);
                 }
             }
             return Some(table_bits);
@@ -286,8 +305,9 @@ pub(super) fn build(
             // A width with no codewords of its own still gets its pairs before the next
             // doubling.
             lit_start[len as usize + 1] = num_lits;
+            length_start[len as usize + 1] = num_lengths;
             if add_pairs && len <= table_bits {
-                add_pairs_of_span(table, &lits, &lit_start, len);
+                add_pairs_of_span(table, &lits, &lit_start, &lengths, &length_start, len);
             }
         }
     }
@@ -345,19 +365,32 @@ pub(super) enum Pairs {
     Add,
 }
 
-/// Writes the pairs whose two literal codes take `span` bits together into the table, now
+/// Writes the pairs whose two codewords take `span` bits together into the table, now
 /// `2^span` entries wide: each once, at the codes' bit-reversed concatenation. `lits` holds
 /// the literals' bit-reversed codes and symbols by code length, `lit_start[len]..
-/// lit_start[len + 1]`, for every length below `span`.
-fn add_pairs_of_span(table: &mut [u32], lits: &[(u32, u32)], lit_start: &[usize], span: u32) {
+/// lit_start[len + 1]`, for every length below `span`. `lengths` groups
+/// short length symbols in the same way with their precomputed base and extra bits.
+fn add_pairs_of_span(
+    table: &mut [u32],
+    lits: &[(u32, u32)],
+    lit_start: &[usize],
+    lengths: &[(u32, u32)],
+    length_start: &[usize],
+    span: u32,
+) {
     for a in 1..span {
         let b = span - a;
         let firsts = &lits[lit_start[a as usize]..lit_start[a as usize + 1]];
         let seconds = &lits[lit_start[b as usize]..lit_start[b as usize + 1]];
+        let runs = &lengths[length_start[b as usize]..length_start[b as usize + 1]];
         for &(rev1, sym1) in firsts {
-            let entry = LITERAL | PAIR | sym1 << 16 | span;
+            let entry = LITERAL | PAIR | sym1 << 15 | span;
             for &(rev2, sym2) in seconds {
-                table[(rev1 | rev2 << a) as usize] = entry | sym2 << 8;
+                table[(rev1 | rev2 << a) as usize] = entry | sym2 << 23;
+            }
+            let entry = LIT_LENGTH | sym1 << 23 | span << 8 | span;
+            for &(rev2, result) in runs {
+                table[(rev1 | rev2 << a) as usize] = entry + result;
             }
         }
     }
@@ -386,4 +419,63 @@ fn reversed(code: u32, len: u32) -> u32 {
 fn next_codeword(codeword: u32, len: u32) -> u32 {
     let bit = 1 << (31 - (codeword ^ ((1 << len) - 1)).leading_zeros());
     (codeword & (bit - 1)) | bit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_entries_agree_with_two_plain_lookups() {
+        let mut lens = [0u8; NUM_LITLEN_SYMS];
+        // Include odd and high literals, an end marker, both limits of
+        // short lengths, and two lengths too large for fusion.
+        for i in [0, 127, 255, 256, 257, 280, 281, 285] {
+            lens[i] = 3;
+        }
+        let make = |pairs| {
+            let mut table = vec![0; LITLEN_ENOUGH];
+            build(
+                &mut table,
+                &lens,
+                &LITLEN_RESULTS,
+                TableBits::Fixed(LITLEN_TABLEBITS),
+                MAX_CODEWORD_LEN,
+                &mut [0; NUM_LITLEN_SYMS],
+                pairs,
+            )
+            .unwrap();
+            table
+        };
+        let plain = make(Pairs::None);
+        let compound = make(Pairs::Add);
+        for input in 0..1 << LITLEN_TABLEBITS {
+            let first = plain[input];
+            let second = plain[input >> 3];
+            let result = compound[input];
+            if first & LITERAL == 0 {
+                assert_eq!(result, first);
+            } else if second & LITERAL != 0 {
+                assert_eq!(result & (PAIR | LITERAL), PAIR | LITERAL);
+                assert_eq!(result & 255, 6);
+                assert_eq!((result >> 15) as u8, (first >> 15) as u8);
+                assert_eq!((result >> 23) as u8, (second >> 15) as u8);
+            } else if cfg!(all(target_arch = "x86_64", not(feature = "force-portable")))
+                && second & EXCEPTIONAL == 0
+                && second >> 16 <= 115
+            {
+                assert_eq!(result & (LITERAL | LIT_LENGTH | EXCEPTIONAL), LIT_LENGTH);
+                assert_eq!((result >> 23) as u8, (first >> 15) as u8);
+                assert_eq!((result >> 16) & 127, second >> 16);
+                assert_eq!(result & 255, 3 + (second & 255));
+                let input_bits = input as u64;
+                assert_eq!(
+                    super::super::extra_bits(result, input_bits),
+                    super::super::extra_bits(second, input_bits >> 3)
+                );
+            } else {
+                assert_eq!(result, first);
+            }
+        }
+    }
 }

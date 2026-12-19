@@ -230,7 +230,7 @@ unsafe fn fastloop_pair(
     while fa.room() && fb.room() {
         // SAFETY: `room` holds for both.
         unsafe {
-            match fa.step() {
+            match fa.step::<false, true>() {
                 Ok(Step::Go) => {}
                 Ok(Step::EndOfBlock) => {
                     end_a = true;
@@ -241,7 +241,7 @@ unsafe fn fastloop_pair(
                     return Err(Failed::A);
                 }
             }
-            match fb.step() {
+            match fb.step::<false, true>() {
                 Ok(Step::Go) => {}
                 Ok(Step::EndOfBlock) => {
                     end_b = true;
