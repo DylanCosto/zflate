@@ -31,6 +31,21 @@ const HC_HASH3: usize = HC_NEXT + WINDOW_SIZE;
 const HC_HASH4: usize = HC_HASH3 + (1 << HASH3_ORDER);
 const HC_TABLES_LEN: usize = HC_HASH4 + (1 << HASH4_ORDER);
 
+// On short inputs, long searches can overlap the two chains of even and odd
+// candidates. Keep a link per input position, with two heads per 4-byte hash.
+// The 3-byte table and rolling-window layout are unchanged. For levels 6
+// through 9 the extra links and heads cost 192 KiB per compressor, including
+// when it is reused for inputs that need a rolling window.
+const DUAL_HASH3: usize = SMALL_INPUT_MAX + 1;
+const DUAL_HASH4: usize = DUAL_HASH3 + (1 << HASH3_ORDER);
+const DUAL_TABLES_LEN: usize = DUAL_HASH4 + (2 << HASH4_ORDER);
+
+pub(super) type HashChains = Chains<HC_TABLES_LEN>;
+#[cfg(target_arch = "x86_64")]
+pub(super) type DeepChains = Chains<DUAL_TABLES_LEN>;
+#[cfg(not(target_arch = "x86_64"))]
+pub(super) type DeepChains = HashChains;
+
 /// The bytes left a position needs for the hash table to look there: a 4-byte match and the
 /// next position's hash.
 pub(super) const TABLE_REQUIRED_BYTES: usize = 5;
@@ -496,11 +511,11 @@ impl HashTable {
 ///
 /// Its methods take `FIND3`: whether the parser looks for 3-byte matches. Without them,
 /// the 3-byte heads are neither kept nor read.
-pub(super) struct HashChains {
+pub(super) struct Chains<const N: usize> {
     /// Each position's predecessor in its 4-byte chain, the 3-byte heads, and the 4-byte
     /// heads, in one allocation, so the search needs one base pointer and not three: it
     /// is short of registers.
-    tables: Box<[i16; HC_TABLES_LEN]>,
+    tables: Box<[i16; N]>,
     window: Window,
 }
 
@@ -512,7 +527,7 @@ pub(super) struct Match {
     pub(super) offset: u32,
 }
 
-impl HashChains {
+impl<const N: usize> Chains<N> {
     pub(super) fn try_new() -> Option<Self> {
         Some(Self {
             tables: try_boxed_table()?,
@@ -532,8 +547,17 @@ impl HashChains {
         data: &[u8],
     ) -> [usize; 2] {
         debug_assert_eq!(SMALL, data.len() <= SMALL_INPUT_MAX);
-        let heads = if FIND3 { HC_HASH3 } else { HC_HASH4 };
-        self.tables[heads..].fill(if SMALL { SMALL_EMPTY } else { EMPTY });
+        let heads = if FIND3 {
+            Self::hash3_slot::<SMALL>(0)
+        } else {
+            Self::hash4_slot::<SMALL>(0)
+        };
+        let end = if Self::dual::<SMALL>() {
+            DUAL_TABLES_LEN
+        } else {
+            HC_TABLES_LEN
+        };
+        self.tables[heads..end].fill(if SMALL { SMALL_EMPTY } else { EMPTY });
         self.window.base = 0;
         if data.len() >= 4 {
             Self::hashes::<FIND3>(load_u32(data, 0))
@@ -553,21 +577,57 @@ impl HashChains {
         [h3, hash(seq, HASH4_ORDER)]
     }
 
-    #[inline(always)]
-    fn hash3_slot(h: usize) -> usize {
-        HC_HASH3 + (h & ((1 << HASH3_ORDER) - 1))
+    const fn dual<const SMALL: bool>() -> bool {
+        SMALL && N == DUAL_TABLES_LEN
     }
 
     #[inline(always)]
-    fn hash4_slot(h: usize) -> usize {
-        HC_HASH4 + (h & ((1 << HASH4_ORDER) - 1))
+    fn hash3_slot<const SMALL: bool>(h: usize) -> usize {
+        let start = if Self::dual::<SMALL>() {
+            DUAL_HASH3
+        } else {
+            HC_HASH3
+        };
+        start + (h & ((1 << HASH3_ORDER) - 1))
     }
 
-    /// The chain link of the window position `cur`, or of `node`, which may be in the
-    /// window before.
     #[inline(always)]
-    fn next_slot(cur: usize) -> usize {
-        HC_NEXT + (cur & (WINDOW_SIZE - 1))
+    fn hash4_slot<const SMALL: bool>(h: usize) -> usize {
+        let index = h & ((1 << HASH4_ORDER) - 1);
+        if Self::dual::<SMALL>() {
+            DUAL_HASH4 + 2 * index
+        } else {
+            HC_HASH4 + index
+        }
+    }
+
+    #[inline(always)]
+    fn next_slot<const SMALL: bool>(cur: usize) -> usize {
+        let len = if Self::dual::<SMALL>() {
+            DUAL_HASH3
+        } else {
+            WINDOW_SIZE
+        };
+        HC_NEXT + (cur & (len - 1))
+    }
+
+    /// Return the current heads, then insert `cur`. With two heads, a
+    /// link skips one candidate. Reading the other head while following
+    /// this link still visits every candidate in the original order.
+    #[inline(always)]
+    fn insert<const SMALL: bool>(t: &mut [i16; N], cur: usize, hash: usize) -> (i16, i16) {
+        let slot = Self::hash4_slot::<SMALL>(hash);
+        let first = t[slot];
+        let second = if Self::dual::<SMALL>() {
+            let second = t[slot + 1];
+            t[slot + 1] = first;
+            second
+        } else {
+            EMPTY
+        };
+        t[slot] = cur as i16;
+        t[Self::next_slot::<SMALL>(cur)] = if Self::dual::<SMALL>() { second } else { first };
+        (first, second)
     }
 
     /// The position `pos` as the tables store it: for a small input the position itself,
@@ -581,7 +641,7 @@ impl HashChains {
             let tables = &mut self.tables;
             self.window.pos(pos, || {
                 // Without `FIND3`, the 3-byte heads are not used.
-                let (links_and_heads3, heads4) = tables.split_at_mut(HC_HASH4);
+                let (links_and_heads3, heads4) = tables[..HC_TABLES_LEN].split_at_mut(HC_HASH4);
                 rebase(if FIND3 {
                     links_and_heads3
                 } else {
@@ -652,16 +712,14 @@ impl HashChains {
         let [h3, h4] = *next_hashes;
         let t = &mut self.tables;
         let node3 = if FIND3 {
-            t[Self::hash3_slot(h3)]
+            t[Self::hash3_slot::<SMALL>(h3)]
         } else {
             EMPTY
         };
-        let mut node4 = t[Self::hash4_slot(h4)];
+        let (mut node4, mut next4) = Self::insert::<SMALL>(t, cur, h4);
         if FIND3 {
-            t[Self::hash3_slot(h3)] = cur as i16;
+            t[Self::hash3_slot::<SMALL>(h3)] = cur as i16;
         }
-        t[Self::hash4_slot(h4)] = cur as i16;
-        t[Self::next_slot(cur)] = node4;
         // SAFETY (for every unchecked load and extension below): the check above puts
         // `max_len` bytes, at least 5, from `pos` in `data`; candidates are before `pos`
         // (`candidate`), and a load at `end` is within `max_len`, as `best_len < nice_len
@@ -669,9 +727,9 @@ impl HashChains {
         let [n3, n4] = Self::hashes::<FIND3>(unsafe { load_u32_unchecked(data, pos + 1) });
         *next_hashes = [n3, n4];
         if FIND3 {
-            prefetch(&t[Self::hash3_slot(n3)]);
+            prefetch(&t[Self::hash3_slot::<SMALL>(n3)]);
         }
-        prefetch(&t[Self::hash4_slot(n4)]);
+        prefetch(&t[Self::hash4_slot::<SMALL>(n4)]);
 
         let mut depth = max_depth;
         let mut best = pos;
@@ -679,7 +737,14 @@ impl HashChains {
             len: best_len,
             offset: (pos - best) as u32,
         };
-        let link = |node: i16| self.tables[Self::next_slot(usize::from(node as u16))];
+        let advance = |node: i16, next: i16| {
+            let following = self.tables[Self::next_slot::<SMALL>(usize::from(node as u16))];
+            if Self::dual::<SMALL>() {
+                (next, following)
+            } else {
+                (following, EMPTY)
+            }
+        };
         if best_len < 4 {
             let seq4 = unsafe { load_u32_unchecked(data, pos) };
             if FIND3 {
@@ -702,7 +767,7 @@ impl HashChains {
                 if unsafe { load_u32_unchecked(data, m) } == seq4 {
                     break m;
                 }
-                node4 = link(node4);
+                (node4, next4) = advance(node4, next4);
                 depth -= 1;
                 if depth == 0 {
                     return found(best_len, best);
@@ -713,7 +778,7 @@ impl HashChains {
             if best_len >= nice_len {
                 return found(best_len, best);
             }
-            node4 = link(node4);
+            (node4, next4) = advance(node4, next4);
             depth -= 1;
             if depth == 0 {
                 return found(best_len, best);
@@ -735,12 +800,19 @@ impl HashChains {
                 let Some(m) = self.candidate::<SMALL>(node4, pos, cutoff) else {
                     return found(best_len, best);
                 };
-                if unsafe { load_u32_unchecked(data, m + end) } == seq_end
-                    && unsafe { load_u32_unchecked(data, m) } == seq4
-                {
+                let agrees = unsafe { load_u32_unchecked(data, m + end) } == seq_end;
+                let start_matches = || unsafe { load_u32_unchecked(data, m) } == seq4;
+                // Overlap both loads in the two-chain search. For shallow
+                // searches, avoid the second load on an end mismatch.
+                let matches = if Self::dual::<SMALL>() {
+                    agrees & start_matches()
+                } else {
+                    agrees && start_matches()
+                };
+                if matches {
                     break m;
                 }
-                node4 = link(node4);
+                (node4, next4) = advance(node4, next4);
                 depth -= 1;
                 if depth == 0 {
                     return found(best_len, best);
@@ -754,7 +826,7 @@ impl HashChains {
                     break;
                 }
             }
-            node4 = link(node4);
+            (node4, next4) = advance(node4, next4);
             depth -= 1;
             if depth == 0 {
                 break;
@@ -763,10 +835,11 @@ impl HashChains {
         found(best_len, best)
     }
 
-    /// Inserts the remaining positions of a match. At level 5, no search
+    /// Inserts the remaining positions of a match. No search
     /// can reach more than depth entries in a chain. In a periodic run
     /// every key in the omitted prefix has at least depth newer entries.
     /// Keep three more positions whose four-byte keys can extend past the run.
+    /// The latest three-byte key is also retained since it needs just two.
     /// `depth` must be the deepest any search of this input goes, or the output
     /// changes (still valid, but with matches missed).
     #[inline(always)]
@@ -779,7 +852,7 @@ impl HashChains {
         period: u32,
         depth: u32,
     ) {
-        if SMALL && !FIND3 && count >= MIN_PERIODIC_SKIP {
+        if SMALL && (!FIND3 || Self::dual::<SMALL>()) && count >= MIN_PERIODIC_SKIP {
             let keep = depth as usize * period as usize + 3;
             if count > keep && data.len() - pos >= count + 5 {
                 pos += count - keep;
@@ -809,18 +882,17 @@ impl HashChains {
             let cur = self.cur::<SMALL, FIND3>(p);
             let t = &mut self.tables;
             if FIND3 {
-                t[Self::hash3_slot(h3)] = cur as i16;
+                t[Self::hash3_slot::<SMALL>(h3)] = cur as i16;
             }
-            t[Self::next_slot(cur)] = t[Self::hash4_slot(h4)];
-            t[Self::hash4_slot(h4)] = cur as i16;
+            Self::insert::<SMALL>(t, cur, h4);
             // SAFETY: `count + 5 <= data.len() - pos`, checked above, so the 4 bytes at
             // `p + 1 < pos + count` are in `data`.
             [h3, h4] = Self::hashes::<FIND3>(unsafe { load_u32_unchecked(data, p + 1) });
         }
         if FIND3 {
-            prefetch(&self.tables[Self::hash3_slot(h3)]);
+            prefetch(&self.tables[Self::hash3_slot::<SMALL>(h3)]);
         }
-        prefetch(&self.tables[Self::hash4_slot(h4)]);
+        prefetch(&self.tables[Self::hash4_slot::<SMALL>(h4)]);
         *next_hashes = [h3, h4];
     }
 }
@@ -1083,6 +1155,51 @@ mod tests {
                     *all.buckets == *some.buckets && all_key == some_key,
                     "period {period}, length {len}"
                 );
+            }
+        }
+    }
+
+    /// Two interleaved chains must give the same length and distance as
+    /// walking a single chain in order, even at the window cutoff, with
+    /// ties, partial-depth searches, and omitted periodic inserts.
+    #[test]
+    fn interleaved_chains_preserve_the_match_order() {
+        let mut single = HashChains::try_new().expect("chains");
+        let mut dual = Chains::<DUAL_TABLES_LEN>::try_new().expect("chains");
+        for depth in [35, 100, 300, 600] {
+            for period in [1, 2, 3, 7, 99] {
+                let (mut data, start) = periodic(period, 258, 9043 + period as u64);
+                let block = data.clone();
+                while data.len() < SMALL_INPUT_MAX {
+                    data.extend_from_slice(&block);
+                    if let Some(end) = data.last_mut() {
+                        *end ^= 1;
+                    }
+                }
+                data.truncate(SMALL_INPUT_MAX);
+                let mut a = single.reset::<true, true>(&data);
+                let mut b = dual.reset::<true, true>(&data);
+                single.skip::<true, true>(&mut a, &data, 0, start + 258);
+                dual.skip::<true, true>(&mut b, &data, 0, start + 1);
+                dual.skip_match::<true, true>(&mut b, &data, start + 1, 257, period as u32, depth);
+                let mut pos = start + 258;
+                while pos + 5 <= data.len() {
+                    let max_len = (data.len() - pos).min(258) as u32;
+                    let best = (2 + (pos % 11) as u32).min(max_len - 1);
+                    let limit = [1, 2, 3, depth / 4, depth][pos % 5];
+                    let x = single.longest_match::<true, true>(
+                        &mut a, &data, pos, best, max_len, max_len, limit,
+                    );
+                    let y = dual.longest_match::<true, true>(
+                        &mut b, &data, pos, best, max_len, max_len, limit,
+                    );
+                    assert_eq!(
+                        (x.len, x.offset, a),
+                        (y.len, y.offset, b),
+                        "period {period}, depth {limit}, position {pos}"
+                    );
+                    pos += 1;
+                }
             }
         }
     }
