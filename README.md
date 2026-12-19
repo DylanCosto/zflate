@@ -6,8 +6,9 @@ blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
 - **libdeflate's API**: whole buffers in, whole buffers out, no streaming. That is all BGZF
   and CRAM need, and it spares the decoder a streaming inflater's bookkeeping.
-- **Decompression faster than libdeflate's** on every BGZF file tested, on x86-64 and Apple
-  silicon.
+- **BGZF decompression** tuned for x86-64 and Apple silicon. The
+  [performance log](docs/PERFORMANCE-LOG.md#515-x86-64-bgzf-comparison-with-libdeflate-127)
+  compares seven inputs with libdeflate 1.27 on x86-64, including the cases where it wins.
 - **Compression at libdeflate's sizes**, at every level from 0 to 12, with level 5 tuned
   for speed.
 - **No C code**, and one dependency (`simd-adler32`). CPU features are detected at run time.
@@ -69,6 +70,11 @@ Level 5 searches less deeply than libdeflate's and takes no 3-byte matches: on B
 VCF it is 1.2–1.8 times as fast as libdeflate's level 5, at about the same size. Other data
 can grow more: CRAM's gzip blocks from unaligned HiFi reads came out 8.8% larger than
 libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)).
+
+On x86-64, levels 6–9 allocate 448 KiB of match tables per compressor
+(previously 256 KiB). Inputs up to 65,535 bytes can overlap two chain
+searches. Longer inputs use the rolling window in the same allocation.
+Budget for one allocation per concurrent compressor.
 
 ## Speed
 
