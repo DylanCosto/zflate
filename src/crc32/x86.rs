@@ -1,11 +1,11 @@
 //! CRC32 by folding with carry-less multiplication: PCLMULQDQ on 128-bit vectors, and
-//! VPCLMULQDQ with AVX-512 on 512-bit ones. The algorithm and its structure follow
+//! VPCLMULQDQ on 256-bit (AVX2) or 512-bit (AVX-512) vectors. The algorithm and structure follow
 //! libdeflate's `x86/crc32_pclmul_template.h` (MIT); its `scripts/gen-crc32-consts.py`
 //! derives the constants.
 //!
 //! The message is a polynomial over GF(2). Multiplying a 128-bit piece by `x^d mod G` moves
 //! it `d` bits later without changing the remainder, so it can be XORed into the piece
-//! there ("folding"). Eight accumulators fold in parallel to hide the multiplier's latency,
+//! there ("folding"). Several accumulators fold in parallel to hide the multiplier's latency,
 //! then fold into each other, and a Barrett reduction turns the last 128 bits into the CRC.
 
 use std::arch::x86_64::*;
@@ -45,25 +45,26 @@ static SHIFT_TAB: [u8; 48] = {
 /// The implementations this CPU supports, fastest first.
 pub(super) fn available() -> Vec<(&'static str, Impl)> {
     let mut impls = Vec::new();
-    // Every feature `vl512` is built with, though AVX-512 CPUs have SSE4.1 and AVX2: a
-    // virtual machine may mask features oddly.
-    if is_x86_feature_detected!("vpclmulqdq")
-        && is_x86_feature_detected!("pclmulqdq")
-        && is_x86_feature_detected!("sse4.1")
-        && is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("avx512bw")
-        && is_x86_feature_detected!("avx512vl")
-    {
-        // SAFETY: returned only once the CPU features `vl512` needs are detected.
-        let f: Impl = |crc, data| unsafe { vl512(crc, data) };
-        impls.push(("vpclmulqdq-avx512", f));
+    if !is_x86_feature_detected!("pclmulqdq") || !is_x86_feature_detected!("sse4.1") {
+        return impls;
     }
-    if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
-        // SAFETY: returned only once the CPU features `vl16` needs are detected.
-        let f: Impl = |crc, data| unsafe { vl16(crc, data) };
-        impls.push(("pclmulqdq", f));
+    if is_x86_feature_detected!("vpclmulqdq") && is_x86_feature_detected!("avx2") {
+        // Check each required feature explicitly. A VM can mask them independently.
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+        {
+            // SAFETY: all the CPU features `vl512` needs are detected.
+            let f: Impl = |crc, data| unsafe { vl512(crc, data) };
+            impls.push(("vpclmulqdq-avx512", f));
+        }
+        // SAFETY: all the CPU features `vl256` needs are detected.
+        let f: Impl = |crc, data| unsafe { vl256(crc, data) };
+        impls.push(("vpclmulqdq-avx2", f));
     }
+    // SAFETY: all the CPU features `vl16` needs are detected.
+    let f: Impl = |crc, data| unsafe { vl16(crc, data) };
+    impls.push(("pclmulqdq", f));
     impls
 }
 
@@ -239,6 +240,72 @@ fn fold_group<'d, const N: usize>(
         *acc = fold128(*acc, n, mults);
     }
     r
+}
+
+/// Two independent 128-bit lanes per AVX2 vector. This uses the VEX form
+/// of VPCLMULQDQ and does not require AVX-512.
+#[inline]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+fn fold256_avx2(src: __m256i, dst: __m256i, mults: __m256i) -> __m256i {
+    let lo = _mm256_clmulepi64_epi128::<0x00>(src, mults);
+    let hi = _mm256_clmulepi64_epi128::<0x11>(src, mults);
+    _mm256_xor_si256(_mm256_xor_si256(lo, hi), dst)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load256(lane: &[u8; 32]) -> __m256i {
+    // SAFETY: the lane contains all 32 bytes. No alignment is required.
+    unsafe { _mm256_loadu_si256(lane.as_ptr().cast()) }
+}
+
+/// Fold the first N accumulators onto the next N. If a group of N
+/// input vectors remains, fold that into the result as well.
+#[inline]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+fn halve_pairs<const N: usize>(v: &mut [__m256i], rest: &mut &[[u8; 32]], m: (u32, u32)) {
+    let m = _mm256_broadcastsi128_si256(mults128(m));
+    for i in 0..N {
+        v[i] = fold256_avx2(v[i], v[i + N], m);
+    }
+    if let Some((lanes, tail)) = rest.split_first_chunk::<N>() {
+        for (a, lane) in v[..N].iter_mut().zip(lanes) {
+            *a = fold256_avx2(*a, load256(lane), m);
+        }
+        *rest = tail;
+    }
+}
+
+/// Four vectors per 128-byte group, then two, one and finally a
+/// single 128-bit lane for the same tail handling as `vl16`.
+#[target_feature(enable = "avx2,vpclmulqdq,pclmulqdq,sse4.1")]
+fn vl256(crc: u32, data: &[u8]) -> u32 {
+    let (lanes, tail) = data.as_chunks::<32>();
+    let (groups, mut rest) = lanes.as_chunks::<4>();
+    let Some((first, groups)) = groups.split_first() else {
+        return vl16(crc, data);
+    };
+    let mut v = [_mm256_setzero_si256(); 4];
+    for (acc, lane) in v.iter_mut().zip(first) {
+        *acc = load256(lane);
+    }
+    let start = _mm256_zextsi128_si256(_mm_cvtsi32_si128(crc.cast_signed()));
+    v[0] = _mm256_xor_si256(v[0], start);
+
+    let m = _mm256_broadcastsi128_si256(mults128(FOLD_1024));
+    for group in groups {
+        for (acc, lane) in v.iter_mut().zip(group) {
+            *acc = fold256_avx2(*acc, load256(lane), m);
+        }
+    }
+    halve_pairs::<2>(&mut v, &mut rest, FOLD_512);
+    halve_pairs::<1>(&mut v, &mut rest, FOLD_256);
+    let x = fold128(
+        _mm256_extracti128_si256::<0>(v[0]),
+        _mm256_extracti128_si256::<1>(v[0]),
+        mults128(FOLD_128),
+    );
+    finish::<1>(x, data, tail)
 }
 
 #[inline]
