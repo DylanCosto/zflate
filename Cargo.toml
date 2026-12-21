@@ -21,9 +21,6 @@ force-portable = []
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
 
-[dependencies]
-simd-adler32 = { version = "0.3.7", default-features = false, features = ["std"] }
-
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 crc32fast = "1.5"
@@ -47,4 +44,8 @@ debug = true
 
 [[bench]]
 name = "crc32"
+harness = false
+
+[[bench]]
+name = "adler32"
 harness = false
