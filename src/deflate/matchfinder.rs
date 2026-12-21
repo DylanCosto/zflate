@@ -720,10 +720,7 @@ impl<const N: usize> Chains<N> {
         if FIND3 {
             t[Self::hash3_slot::<SMALL>(h3)] = cur as i16;
         }
-        // SAFETY (for every unchecked load and extension below): the check above puts
-        // `max_len` bytes, at least 5, from `pos` in `data`; candidates are before `pos`
-        // (`candidate`), and a load at `end` is within `max_len`, as `best_len < nice_len
-        // <= max_len` (clamped above).
+        // SAFETY: the length checks above leave at least five bytes from `pos`.
         let [n3, n4] = Self::hashes::<FIND3>(unsafe { load_u32_unchecked(data, pos + 1) });
         *next_hashes = [n3, n4];
         if FIND3 {
@@ -746,6 +743,7 @@ impl<const N: usize> Chains<N> {
             }
         };
         if best_len < 4 {
+            // SAFETY: at least five bytes are readable from `pos`.
             let seq4 = unsafe { load_u32_unchecked(data, pos) };
             if FIND3 {
                 // With no position of the same 3-byte hash in the window, there is no match.
@@ -753,6 +751,7 @@ impl<const N: usize> Chains<N> {
                     return none;
                 };
                 if best_len < 3
+                    // SAFETY: `candidate` ensures m3 < pos and pos + 4 is in bounds.
                     && unsafe { load_u32_unchecked(data, m3) } & 0xff_ffff == seq4 & 0xff_ffff
                 {
                     best_len = 3;
@@ -764,6 +763,7 @@ impl<const N: usize> Chains<N> {
                 let Some(m) = self.candidate::<SMALL>(node4, pos, cutoff) else {
                     return found(best_len, best);
                 };
+                // SAFETY: `candidate` ensures m < pos and pos + 4 is in bounds.
                 if unsafe { load_u32_unchecked(data, m) } == seq4 {
                     break m;
                 }
@@ -774,6 +774,7 @@ impl<const N: usize> Chains<N> {
                 }
             };
             best = m;
+            // SAFETY: m < pos and the length checks give pos + max_len <= data.len().
             best_len = unsafe { lz_extend_unchecked(data, pos, m, 4, max_len) };
             if best_len >= nice_len {
                 return found(best_len, best);
@@ -790,6 +791,8 @@ impl<const N: usize> Chains<N> {
             // Skip to a candidate that could be longer: it must agree at the 4 bytes ending
             // one past the best length, and at its first 4.
             let end = best_len as usize - 3;
+            // SAFETY: 4 <= best_len < nice_len <= max_len, so end + 4
+            // is at most max_len, which fits in the input from pos.
             let (seq_end, seq4) = unsafe {
                 (
                     load_u32_unchecked(data, pos + end),
@@ -800,7 +803,9 @@ impl<const N: usize> Chains<N> {
                 let Some(m) = self.candidate::<SMALL>(node4, pos, cutoff) else {
                     return found(best_len, best);
                 };
+                // SAFETY: m < pos and the same load at pos + end is in bounds.
                 let agrees = unsafe { load_u32_unchecked(data, m + end) } == seq_end;
+                // SAFETY: m < pos and at least four bytes are readable from pos.
                 let start_matches = || unsafe { load_u32_unchecked(data, m) } == seq4;
                 // Overlap both loads in the two-chain search. For shallow
                 // searches, avoid the second load on an end mismatch.
@@ -818,6 +823,7 @@ impl<const N: usize> Chains<N> {
                     return found(best_len, best);
                 }
             };
+            // SAFETY: m < pos and the length checks give pos + max_len <= data.len().
             let len = unsafe { lz_extend_unchecked(data, pos, m, 4, max_len) };
             if len > best_len {
                 best_len = len;
