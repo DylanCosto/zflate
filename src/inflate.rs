@@ -1,21 +1,23 @@
 //! Raw DEFLATE decompression (RFC 1951) into a caller's buffer, after libdeflate's
 //! `decompress_template.h` (MIT).
 //!
-//! This is the plain version: one symbol per refill, matches copied a byte at a time, every
-//! access checked. It accepts and rejects exactly what libdeflate does, so the fast paths can
-//! be added one at a time against it.
+//! The fast loop handles the interior of a block. Near either buffer's end,
+//! the checked loop handles the same entries, including paired symbols.
 
 mod batch;
 mod bits;
 mod table;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 pub(crate) use self::batch::inflate_batch;
 use self::bits::{Bits, CONSUMABLE, mask};
 use self::table::{
-    END_OF_BLOCK, EXCEPTIONAL, LITERAL, LITLEN_ENOUGH, LITLEN_RESULTS, LITLEN_TABLEBITS,
-    LITLEN_TABLEBITS_PLAIN, MAX_CODEWORD_LEN, MAX_PRE_CODEWORD_LEN, NUM_LITLEN_SYMS,
-    NUM_OFFSET_SYMS, NUM_PRECODE_SYMS, OFFSET_ENOUGH, OFFSET_RESULTS, OFFSET_TABLEBITS, PAIR,
-    PRECODE_ENOUGH, PRECODE_RESULTS, PRECODE_TABLEBITS, Pairs, SUBTABLE_POINTER, TableBits,
+    END_OF_BLOCK, EXCEPTIONAL, LIT_LENGTH, LITERAL, LITLEN_ENOUGH, LITLEN_RESULTS,
+    LITLEN_TABLEBITS, LITLEN_TABLEBITS_PLAIN, MAX_CODEWORD_LEN, MAX_PRE_CODEWORD_LEN,
+    NUM_LITLEN_SYMS, NUM_OFFSET_SYMS, NUM_PRECODE_SYMS, OFFSET_ENOUGH, OFFSET_RESULTS,
+    OFFSET_TABLEBITS, PAIR, PRECODE_ENOUGH, PRECODE_RESULTS, PRECODE_TABLEBITS, Pairs,
+    SUBTABLE_POINTER, TableBits,
 };
 use crate::{DecompressionError, alloc::try_box};
 
@@ -106,8 +108,11 @@ fn inflate_dispatch(
     out: &mut [u8],
 ) -> Result<Inflated, DecompressionError> {
     #[cfg(target_arch = "x86_64")]
-    if !cfg!(feature = "force-portable") && is_x86_feature_detected!("bmi2") {
-        // SAFETY: the CPU has BMI2.
+    if !cfg!(feature = "force-portable")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("ssse3")
+    {
+        // SAFETY: the CPU has BMI2 and SSSE3.
         return unsafe { inflate_bmi2(t, data, out) };
     }
     // SAFETY: without BMI2, nothing is required.
@@ -117,13 +122,13 @@ fn inflate_dispatch(
 /// [`inflate_body`] compiled with BMI2, as libdeflate also builds its decompressor:
 /// `bzhi` extracts the low bits of the buffer, and `shrx` shifts without tying up `cl`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
+#[target_feature(enable = "bmi2,ssse3")]
 fn inflate_bmi2(
     t: &mut Tables,
     data: &[u8],
     out: &mut [u8],
 ) -> Result<Inflated, DecompressionError> {
-    // SAFETY: this function runs only on a CPU with BMI2.
+    // SAFETY: this function requires BMI2 and SSSE3.
     unsafe { inflate_body::<true>(t, data, out) }
 }
 
@@ -132,7 +137,7 @@ fn inflate_bmi2(
 ///
 /// # Safety
 ///
-/// With `BMI2`, the CPU must have BMI2.
+/// With `BMI2`, the CPU must have BMI2 and SSSE3.
 #[inline(always)]
 unsafe fn inflate_body<const BMI2: bool>(
     t: &mut Tables,
@@ -166,7 +171,7 @@ unsafe fn inflate_body<const BMI2: bool>(
 ///
 /// # Safety
 ///
-/// With `BMI2`, the CPU must have BMI2.
+/// With `BMI2`, the CPU must have BMI2 and SSSE3.
 #[inline(always)]
 unsafe fn fastloop_for<const BMI2: bool>(
     t: &Tables,
@@ -177,15 +182,15 @@ unsafe fn fastloop_for<const BMI2: bool>(
 ) -> Result<bool, DecompressionError> {
     #[cfg(target_arch = "x86_64")]
     if BMI2 {
-        // SAFETY: with `BMI2`, the caller promises the CPU has BMI2.
+        // SAFETY: the dispatcher checked BMI2 and SSSE3.
         return unsafe { fastloop_bmi2(t, bits, out, pos, litlen_mask) };
     }
     fastloop(t, bits, out, pos, litlen_mask)
 }
 
-/// [`fastloop`] compiled with BMI2.
+/// [`fastloop`] compiled with BMI2 and SSSE3.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
+#[target_feature(enable = "bmi2,ssse3")]
 #[inline(never)]
 fn fastloop_bmi2(
     t: &Tables,
@@ -194,7 +199,18 @@ fn fastloop_bmi2(
     pos: &mut usize,
     litlen_mask: u64,
 ) -> Result<bool, DecompressionError> {
-    fastloop(t, bits, out, pos, litlen_mask)
+    // A plain table needs only single-byte literal stores and has no
+    // literal before a length. Choose once per block.
+    // SAFETY: this function requires BMI2 and SSSE3. The table builder
+    // only adds fused entries when `t.pairs` is set. A change to that
+    // flag invalidates cached fixed codes before the next block.
+    unsafe {
+        if t.pairs {
+            fastloop_impl::<true, true>(t, bits, out, pos, litlen_mask)
+        } else {
+            fastloop_impl::<true, false>(t, bits, out, pos, litlen_mask)
+        }
+    }
 }
 
 /// A block's header, read by [`start_block`].
@@ -285,31 +301,36 @@ fn generic_loop(
         let mut entry = t.litlen[(bits.buf() & litlen_mask) as usize];
         let mut saved = bits.buf();
         bits.consume_entry(entry);
-        // A pair's second literal can look like the flag, so check it is no literal.
-        if entry & (LITERAL | SUBTABLE_POINTER) == SUBTABLE_POINTER {
+        if entry & SUBTABLE_POINTER != 0 {
             entry = t.litlen[subtable_index(entry, bits.buf())];
             saved = bits.buf();
             bits.consume_entry(entry);
         }
-        let base = (entry >> 16) as usize;
         if entry & LITERAL != 0 {
+            let literals = (entry >> 15) as u16;
             if entry & PAIR != 0 {
                 // Where libdeflate would write the first and then run out of room,
                 // this fails at once; `inflate` then decodes the stream again
                 // without pairs, so that the error is libdeflate's.
                 let dst = out.get_mut(*pos..*pos + 2).ok_or(InsufficientSpace)?;
-                dst.copy_from_slice(&[base as u8, (entry >> 8) as u8]);
+                dst.copy_from_slice(&literals.to_le_bytes());
                 *pos += 2;
             } else {
-                *out.get_mut(*pos).ok_or(InsufficientSpace)? = base as u8;
+                *out.get_mut(*pos).ok_or(InsufficientSpace)? = literals as u8;
                 *pos += 1;
             }
             continue;
         }
-        if entry & END_OF_BLOCK != 0 {
+        if entry & EXCEPTIONAL != 0 {
+            debug_assert!(entry & END_OF_BLOCK != 0);
             return Ok(());
         }
-        let length = base + extra_bits(entry, saved);
+        if entry & LIT_LENGTH != 0 {
+            *out.get_mut(*pos).ok_or(InsufficientSpace)? = (entry >> 23) as u8;
+            *pos += 1;
+            entry &= (1 << 23) - 1;
+        }
+        let length = (entry >> 16) as usize + extra_bits(entry, saved);
         if length > out.len() - *pos {
             return Err(InsufficientSpace);
         }
@@ -347,7 +368,16 @@ const FASTLOOP_MAX_READ: usize =
 
 /// The most output one fastloop iteration writes past where it starts: two literal entries
 /// of up to two literals each, the longest match, and the slack its copy may write past it.
-const FASTLOOP_MAX_WRITTEN: usize = 4 + 258 + COPY_SLACK;
+/// A length with a preceding literal takes at most 12 + 4 bits and writes
+/// at most 1 + 115 + 15 bytes, within both limits for an ordinary length.
+const FASTLOOP_MAX_WRITTEN: usize = 4 + 258 + FAST_COPY_SLACK;
+
+/// On x86 the fast loop can write four vectors before testing the length.
+const FAST_COPY_SLACK: usize = if cfg!(target_arch = "x86_64") {
+    64 - 1
+} else {
+    COPY_SLACK
+};
 
 /// The fast refill and consumption of [`Bits`], in locals the fastloop can keep in
 /// registers, with a pointer for the input.
@@ -404,6 +434,23 @@ fn fastloop(
     pos: &mut usize,
     litlen_mask: u64,
 ) -> Result<bool, DecompressionError> {
+    // SAFETY: the generic copy works on any CPU.
+    unsafe { fastloop_impl::<false, true>(t, bits, out, pos, litlen_mask) }
+}
+
+/// # Safety
+///
+/// With `X86`, the CPU must have BMI2 and SSSE3. If `PAIRS` is false,
+/// `t` must have a plain literal/length table, without fused entries.
+#[inline(always)]
+unsafe fn fastloop_impl<const X86: bool, const PAIRS: bool>(
+    t: &Tables,
+    bits: &mut Bits<'_>,
+    out: &mut [u8],
+    pos: &mut usize,
+    litlen_mask: u64,
+) -> Result<bool, DecompressionError> {
+    debug_assert!(PAIRS || !t.pairs);
     if !fast_room(bits, out.len(), *pos) {
         return Ok(false);
     }
@@ -411,8 +458,9 @@ fn fastloop(
     let mut f = unsafe { Fast::new(t, bits, out, *pos, litlen_mask) };
     let mut end_of_block = false;
     while f.room() {
-        // SAFETY: `room` holds.
-        if let Step::EndOfBlock = unsafe { f.step() }? {
+        // SAFETY: `room` holds and the caller guarantees the CPU features
+        // and a plain table if `PAIRS` is false.
+        if let Step::EndOfBlock = unsafe { f.step::<X86, PAIRS>() }? {
             end_of_block = true;
             break;
         }
@@ -512,9 +560,12 @@ impl Fast {
     ///
     /// # Safety
     ///
-    /// [`Self::room`] must hold.
+    /// [`Self::room`] must hold. With `X86`, the CPU must have BMI2 and SSSE3.
+    /// If `PAIRS` is false, the table must contain no fused entries.
     #[inline(always)]
-    unsafe fn step(&mut self) -> Result<Step, DecompressionError> {
+    unsafe fn step<const X86: bool, const PAIRS: bool>(
+        &mut self,
+    ) -> Result<Step, DecompressionError> {
         // SAFETY: `t` is live and unchanged while the fastloop runs.
         let t = unsafe { &*self.t };
         let b = &mut self.b;
@@ -523,7 +574,7 @@ impl Fast {
         // of the input and `out_next` more than `FASTLOOP_MAX_WRITTEN` from the end of the
         // output, and those are what one iteration can read and write at most: its refills
         // advance `next` by the bits it consumes and read a word past it, and it writes at
-        // most two literals and a match with its copy's slack. Matches start at most
+        // most two literal entries and a match with its copy's slack. Matches start at most
         // `out_next - out_base` back, as checked.
         unsafe {
             let mut saved = b.buf;
@@ -535,19 +586,19 @@ impl Fast {
                 entry = *t.litlen.get_unchecked((b.buf & self.litlen_mask) as usize);
                 saved = b.buf;
                 b.consume(entry);
-                self.out_next = push_literal(self.out_next, lit);
+                self.out_next = push_literal::<PAIRS>(self.out_next, lit);
                 if entry & LITERAL != 0 {
                     let lit = entry;
                     entry = *t.litlen.get_unchecked((b.buf & self.litlen_mask) as usize);
                     saved = b.buf;
                     b.consume(entry);
-                    self.out_next = push_literal(self.out_next, lit);
+                    self.out_next = push_literal::<PAIRS>(self.out_next, lit);
                     if entry & LITERAL != 0 {
                         // A third, in place of this iteration's length.
                         let lit = entry;
                         self.entry = *t.litlen.get_unchecked((b.buf & self.litlen_mask) as usize);
                         b.refill();
-                        self.out_next = push_literal(self.out_next, lit);
+                        self.out_next = push_literal::<PAIRS>(self.out_next, lit);
                         return Ok(Step::Go);
                     }
                 }
@@ -560,7 +611,7 @@ impl Fast {
                 saved = b.buf;
                 b.consume(entry);
                 if entry & LITERAL != 0 {
-                    let lit = (entry >> 16) as u8;
+                    let lit = (entry >> 15) as u8;
                     self.entry = *t.litlen.get_unchecked((b.buf & self.litlen_mask) as usize);
                     b.refill();
                     *self.out_next = lit;
@@ -571,7 +622,17 @@ impl Fast {
                     return Ok(Step::EndOfBlock);
                 }
             }
-            let length = (entry >> 16) as usize + extra_bits(entry, saved);
+            // A short length can include one literal. The following copy
+            // overwrites this byte for plain lengths. A distance of one
+            // can refer to it immediately, so advance before the check.
+            let mut base = entry >> 16;
+            if PAIRS && (X86 || entry & LIT_LENGTH != 0) {
+                *self.out_next = (entry >> 23) as u8;
+                let preceding = u32::from(entry & LIT_LENGTH != 0);
+                self.out_next = self.out_next.add(preceding as usize);
+                base &= preceding.wrapping_sub(1) | 0x7f;
+            }
+            let length = base as usize + fast_extra_bits::<X86>(entry, saved);
 
             // The offset, refilling first if it and the next lookup might not fit.
             entry = t.offset[(b.buf & mask(OFFSET_TABLEBITS)) as usize];
@@ -586,13 +647,20 @@ impl Fast {
             }
             let saved = b.buf;
             b.consume(entry);
-            let offset = (entry >> 16) as usize + extra_bits(entry, saved);
+            let offset = (entry >> 16) as usize + fast_extra_bits::<X86>(entry, saved);
             if offset > self.out_next.offset_from_unsigned(self.out_base) {
                 return Err(DecompressionError::BadData);
             }
 
             self.entry = *t.litlen.get_unchecked((b.buf & self.litlen_mask) as usize);
             b.refill();
+            #[cfg(target_arch = "x86_64")]
+            if X86 {
+                x86::copy_vectors(self.out_next, offset, length);
+            } else {
+                copy_words(self.out_next, offset, length);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             copy_words(self.out_next, offset, length);
             self.out_next = self.out_next.add(length);
             Ok(Step::Go)
@@ -714,14 +782,20 @@ unsafe fn copy_words(mut dst: *mut u8, offset: usize, length: usize) {
 ///
 /// # Safety
 ///
-/// Two bytes at `dst` must be writable: it writes two either way, without a branch.
+/// Two bytes at `dst` must be writable. With pairs enabled, the store
+/// always writes two bytes, even for a single literal.
 #[inline(always)]
-unsafe fn push_literal(dst: *mut u8, entry: u32) -> *mut u8 {
-    let two = ((entry >> 16) & 0xff) | (entry & 0xff00);
+unsafe fn push_literal<const PAIRS: bool>(dst: *mut u8, entry: u32) -> *mut u8 {
+    let bytes = entry >> 15;
     // SAFETY: as the caller promises.
     unsafe {
-        dst.cast::<u16>().write_unaligned((two as u16).to_le());
-        dst.add(1 + ((entry >> 30) & 1) as usize)
+        if PAIRS {
+            dst.cast::<u16>().write_unaligned((bytes as u16).to_le());
+            dst.add(1 + usize::from(entry & PAIR != 0))
+        } else {
+            *dst = bytes as u8;
+            dst.add(1)
+        }
     }
 }
 
@@ -750,9 +824,27 @@ fn subtable_index(entry: u32, buf: u64) -> usize {
     (entry >> 16) as usize + (buf & mask((entry >> 8) & 0x3f)) as usize
 }
 
+/// Extract only the bits above the codeword. BMI2 reads the low byte
+/// of the whole entry, which already holds the number of bits to keep.
+///
+/// # Safety
+///
+/// With `X86`, the CPU must have BMI2.
+#[inline(always)]
+unsafe fn fast_extra_bits<const X86: bool>(entry: u32, buf: u64) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if X86 {
+        // SAFETY: the dispatcher checked BMI2. Even the longest offset
+        // plus its extra bits uses only the low 28 bits of the buffer.
+        let low = unsafe { std::arch::x86_64::_bzhi_u32(buf as u32, entry) };
+        return (low >> ((entry >> 8) & 31)) as usize;
+    }
+    extra_bits(entry, buf)
+}
+
 /// The value of a length's or offset's extra bits, which follow its codeword in `buf`.
 fn extra_bits(entry: u32, buf: u64) -> usize {
-    ((buf & mask(entry & 0xff)) >> ((entry >> 8) & 0xff)) as usize
+    (((buf & mask(entry & 0xff)) as u32) >> ((entry >> 8) & 31)) as usize
 }
 
 /// Reads a dynamic block's header: the precode, then the literal/length and offset code

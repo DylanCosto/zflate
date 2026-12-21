@@ -1,6 +1,6 @@
 [package]
 name = "zflate"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.91"
 description = "A pure-Rust DEFLATE, zlib, and gzip codec aiming to match or beat libdeflate"
@@ -17,6 +17,9 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
 # Testing only: never dispatch to the BMI2 or SIMD builds, so that the portable code runs
 # on a CPU that has the features.
 force-portable = []
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }

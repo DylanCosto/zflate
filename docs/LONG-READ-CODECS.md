@@ -70,6 +70,11 @@ reference encoders: libdeflate L5, ISA-L L3, zlib-ng L5 and zflate L5. ISA-L has
 levels 0–3; decompression itself has no level setting. Each of the nine
 sample/format cases was checked against all four references.
 
+The archived [decoder settings](results/x86-long-read-codecs-2026-11-07/metadata.json)
+omit `zune-inflate` from the list. The [raw timings](results/x86-long-read-codecs-2026-11-07/measurements.csv.gz)
+include seven rounds for it in each of the 36 comparisons, and the rankings
+include all 12 decoders listed under [Versions](#versions).
+
 zflate had the highest median throughput in **31 of 36** comparisons. The five
 other highest medians were on HiFi CRAM streams, with leads of approximately
 1–5% for libdeflate or ISA-L. This is a result for the tested x86 corpus, not a

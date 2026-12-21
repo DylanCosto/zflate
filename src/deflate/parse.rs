@@ -7,7 +7,7 @@ use crate::alloc::try_boxed_array;
 use super::{
     bitstream::BitWriter,
     block::{BlockCoder, Body, Freqs, Sequence},
-    matchfinder::{HashChains, HashTable, Match, SMALL_INPUT_MAX, TABLE_REQUIRED_BYTES},
+    matchfinder::{Chains, HashChains, HashTable, Match, SMALL_INPUT_MAX, TABLE_REQUIRED_BYTES},
     split::{MIN_BLOCK_LENGTH, SplitStats},
     tables::{MAX_MATCH_LEN, MIN_MATCH_LEN, NUM_LITERALS, offset_slot},
 };
@@ -347,8 +347,13 @@ pub(super) fn compress_greedy<const SMALL: bool>(
 /// it is longer by enough to pay for them and for any larger offset. Without `FIND3`, matches are
 /// at least 4 bytes long.
 #[inline(never)]
-pub(super) fn compress_lazy<const LAZY2: bool, const SMALL: bool, const FIND3: bool>(
-    chains: &mut HashChains,
+pub(super) fn compress_lazy<
+    const LAZY2: bool,
+    const SMALL: bool,
+    const FIND3: bool,
+    const N: usize,
+>(
+    chains: &mut Chains<N>,
     ctx: &mut Ctx,
     seqs: &mut Seqs,
     params: SearchParams,
