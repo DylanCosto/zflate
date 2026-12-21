@@ -885,6 +885,103 @@ Validation: the suite (34 tests) passes in release and debug builds, with Rust 1
 x86-64 under Rosetta, and under AddressSanitizer (nightly, `-Zbuild-std`); 20,002 real
 blocks decoded with no failures; `cargo fmt` and `clippy -D warnings` clean.
 
+### 5.15 x86-64 BGZF comparison with libdeflate 1.27
+
+Intel Core i5-12600K, Linux, one pinned performance core, Rust 1.98.0
+release with fat LTO and one codegen unit. Medians in milliseconds over
+seven randomized rounds after a verification pass. Baseline `2b917b5`
+and candidate `bce8f28`. The C column uses libdeflater 1.27.1. These
+measurements cover in-memory blocks on this machine. They exclude file I/O,
+the BGZF wrapper, record parsing and thread scheduling.
+
+**Decode.** Decode each real BGZF payload into a reusable buffer limited
+to ISIZE and check CRC32 with the same implementation on both sides.
+Compare every byte with libdeflate in the verification pass.
+
+| Input | Baseline | Candidate | C |
+|---|---:|---:|---:|
+| Illumina BAM | 492.0 | 451.1 | 453.9 |
+| HiFi BAM | 408.4 | 373.7 | 377.2 |
+| ONT BAM | 902.8 | 849.0 | 843.5 |
+| 3,202-sample VCF | 632.4 | 394.3 | 571.6 |
+| 3,202-sample BCF | 275.2 | 272.8 | 358.1 |
+| Single-sample VCF | 631.7 | 589.7 | 584.6 |
+| Single-sample BCF | 610.1 | 583.8 | 697.1 |
+
+On this CPU, the BAM and single-sample VCF results are within 1% of C in
+either direction. The cohort VCF and both BCF files show larger margins.
+For less compressible blocks we also fuse a literal and a short length
+in a single table entry. The expansion-ratio cutoff on x86-64 is still
+8. The BMI2 and SSSE3 loop copies short distances with byte shuffles
+and longer distances with ordered vector loads and stores. The portable
+decoder remains available with `force-portable`.
+
+**Encode.** Compress the first 64 MiB of each decompressed file as
+independent 65,495-byte chunks, with a shorter final chunk. Times are for
+raw DEFLATE. A separate pass compared the length-prefixed compressed
+streams with the baseline at levels 5 through 9 and decompressed them
+with libdeflate. All 35 pairs were byte-identical.
+
+| Input | Level 6 baseline | Candidate | C | Level 7 baseline | Candidate | C |
+|---|---:|---:|---:|---:|---:|---:|
+| Illumina BAM | 404.6 | 357.4 | 357.5 | 669.2 | 512.6 | 509.6 |
+| HiFi BAM | 680.7 | 592.2 | 612.1 | 1108.8 | 813.2 | 842.2 |
+| ONT BAM | 636.9 | 589.0 | 578.0 | 913.3 | 726.2 | 733.9 |
+| 3,202-sample VCF | 121.2 | 105.9 | 135.2 | 171.5 | 158.9 | 175.0 |
+| 3,202-sample BCF | 127.4 | 96.9 | 184.2 | 184.5 | 144.5 | 223.9 |
+| Single-sample VCF | 170.7 | 164.3 | 169.0 | 223.0 | 192.2 | 188.0 |
+| Single-sample BCF | 192.5 | 176.7 | 184.4 | 265.4 | 220.4 | 213.8 |
+
+Levels 6–9 on x86-64 trade an additional 192 KiB of match tables per
+compressor for two interleaved chains on inputs up to 65,535 bytes.
+The search visits candidates in the original order. The compact layout
+remains in use at levels 2–5 and on other architectures. These results
+do not establish a speed change on Arm or for large rolling windows.
+
+### 5.16 CRC32 with 256-bit VPCLMULQDQ
+
+The i5-12600K supports VPCLMULQDQ with AVX2. The 512-bit version needs
+additional AVX-512 features, so this machine used to select the 128-bit
+implementation. `edba26f` adds four 256-bit accumulators and keeps the
+existing 128-bit path for inputs shorter than 128 bytes. The dispatch
+order is AVX-512, AVX2, PCLMULQDQ, then scalar, subject to the required
+features. Both implementations that use VPCLMULQDQ also need PCLMULQDQ.
+
+These are median decimal GB/s on blocks already in memory, including
+CRC setup and reduction. The three functions were called through
+function pointers with a rotating order. After a warm-up, each timed
+round moved the input alignment by three bytes. There were eleven rounds
+on a performance core and seven on an efficiency core. The 65,536-byte
+row covers the maximum uncompressed BGZF block size.
+
+| Core | Bytes | 128-bit | 256-bit | libdeflate 1.27 |
+|---|---:|---:|---:|---:|
+| Performance | 128 | 27.0 | 37.4 | 28.5 |
+| Performance | 1,024 | 35.5 | 67.5 | 69.1 |
+| Performance | 65,536 | 37.2 | 74.2 | 73.3 |
+| Efficiency | 128 | 17.3 | 17.5 | 19.1 |
+| Efficiency | 1,024 | 25.5 | 26.7 | 27.1 |
+| Efficiency | 65,536 | 28.4 | 28.4 | 28.3 |
+
+A separate seven-round test held the Pasta reader at `24ee558` and
+changed only the zflate checkout from `bb773c0` to `edba26f`. Borrowed
+BAM scans, including I/O, validation, flags and MAPQ, took the following
+wall times in ms on the same Linux host as in section 5.15. The serial runs were
+pinned to one performance core. Four workers had six performance cores
+available. The input was warm. All counts and checksums agreed.
+
+| BAM | Serial before | Serial after | Four workers before | Four workers after |
+|---|---:|---:|---:|---:|
+| Illumina | 472.2 | 459.7 | 120.9 | 117.3 |
+| HiFi | 390.7 | 384.6 | 102.6 | 99.6 |
+| ONT | 875.0 | 868.9 | 225.9 | 221.1 |
+
+The end-to-end changes are much smaller than the isolated CRC speedup.
+In particular, the serial ONT difference is under 1% on this machine.
+`cargo bench --bench crc32` exercises each available implementation, and
+`cargo test --release every_crc32_implementation_matches_libdeflate` checks
+short lengths, unaligned data, fold boundaries and incremental updates.
+
 ## 6. Where zflate's lead comes from, and its limits
 
 - **Match-heavy data (x.bam-like BAM, BCF, VCF).** ~95% of decode time is Huffman decoding:

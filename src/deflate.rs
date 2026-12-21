@@ -16,7 +16,7 @@ use crate::alloc::try_box;
 
 use self::{
     bitstream::BitWriter,
-    matchfinder::{HashChains, HashTable, SMALL_INPUT_MAX},
+    matchfinder::{DeepChains, HashChains, HashTable, SMALL_INPUT_MAX},
     near_optimal::{NearOptimal, NearOptimalParams},
     parse::{Ctx, SearchParams, Seqs, try_new_seqs},
     split::MIN_BLOCK_LENGTH,
@@ -38,9 +38,9 @@ enum Strategy {
     /// varied) cost more than they save; text gets a longer minimum anyway.
     Lazy4(HashChains),
     /// Levels 6 and 7.
-    Lazy(HashChains),
+    Lazy(DeepChains),
     /// Levels 8 and 9.
-    Lazy2(HashChains),
+    Lazy2(DeepChains),
 
     /// Levels 10 to 12.
     NearOptimal(Box<NearOptimal>),
@@ -82,10 +82,10 @@ impl Deflater {
             3 => (Strategy::Greedy(HashChains::try_new()?), 12, 14),
             4 => (Strategy::Greedy(HashChains::try_new()?), 16, 30),
             5 => (Strategy::Lazy4(HashChains::try_new()?), LEVEL5.0, LEVEL5.2),
-            6 => (Strategy::Lazy(HashChains::try_new()?), 35, 65),
-            7 => (Strategy::Lazy(HashChains::try_new()?), 100, 130),
-            8 => (Strategy::Lazy2(HashChains::try_new()?), 300, 258),
-            9 => (Strategy::Lazy2(HashChains::try_new()?), 600, 258),
+            6 => (Strategy::Lazy(DeepChains::try_new()?), 35, 65),
+            7 => (Strategy::Lazy(DeepChains::try_new()?), 100, 130),
+            8 => (Strategy::Lazy2(DeepChains::try_new()?), 300, 258),
+            9 => (Strategy::Lazy2(DeepChains::try_new()?), 600, 258),
             10 => (near_optimal(35, 75, 2, 32, 0)?, 35, 75),
             11 => (near_optimal(100, 150, 4, 16, 1000)?, 100, 150),
             _ => (near_optimal(300, 258, 10, 1, 10_000)?, 300, 258),
@@ -139,7 +139,7 @@ impl Deflater {
                 parse::compress_greedy::<false>(chains, ctx, seqs(), params, data, &mut w);
             }
             Strategy::Lazy4(chains) if data.len() <= SMALL_INPUT_MAX => {
-                parse::compress_lazy::<false, true, false>(
+                parse::compress_lazy::<false, true, false, _>(
                     chains,
                     ctx,
                     seqs(),
@@ -149,7 +149,7 @@ impl Deflater {
                 );
             }
             Strategy::Lazy4(chains) => {
-                parse::compress_lazy::<false, false, false>(
+                parse::compress_lazy::<false, false, false, _>(
                     chains,
                     ctx,
                     seqs(),
@@ -159,7 +159,7 @@ impl Deflater {
                 );
             }
             Strategy::Lazy(chains) if data.len() <= SMALL_INPUT_MAX => {
-                parse::compress_lazy::<false, true, true>(
+                parse::compress_lazy::<false, true, true, _>(
                     chains,
                     ctx,
                     seqs(),
@@ -169,7 +169,7 @@ impl Deflater {
                 );
             }
             Strategy::Lazy(chains) => {
-                parse::compress_lazy::<false, false, true>(
+                parse::compress_lazy::<false, false, true, _>(
                     chains,
                     ctx,
                     seqs(),
@@ -179,10 +179,17 @@ impl Deflater {
                 );
             }
             Strategy::Lazy2(chains) if data.len() <= SMALL_INPUT_MAX => {
-                parse::compress_lazy::<true, true, true>(chains, ctx, seqs(), params, data, &mut w);
+                parse::compress_lazy::<true, true, true, _>(
+                    chains,
+                    ctx,
+                    seqs(),
+                    params,
+                    data,
+                    &mut w,
+                );
             }
             Strategy::Lazy2(chains) => {
-                parse::compress_lazy::<true, false, true>(
+                parse::compress_lazy::<true, false, true, _>(
                     chains,
                     ctx,
                     seqs(),

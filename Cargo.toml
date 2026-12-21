@@ -18,6 +18,9 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
 # on a CPU that has the features.
 force-portable = []
 
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [dependencies]
 simd-adler32 = { version = "0.3.7", default-features = false, features = ["std"] }
 

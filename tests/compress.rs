@@ -184,6 +184,34 @@ fn synthetic_round_trips() {
     );
 }
 
+/// Reusing the allocation for the rolling window must clear all live heads
+/// when the next input switches back to the short-input layout and vice versa.
+#[test]
+fn switching_match_finder_layouts() {
+    let mut data = Rng(0xB862_3BC3_2014_71F9).bytes(140_000);
+    for byte in &mut data {
+        *byte &= 7;
+    }
+    for level in 6..=9 {
+        let level = CompressionLevel::new(level).expect("level");
+        let mut reused = Compressor::new(level);
+        let mut actual = vec![0; deflate_compress_bound(data.len())];
+        let mut expected = actual.clone();
+        for n in [65_535, 65_536, 900, 140_000, 65_495, 65_537, 65_535] {
+            let input = &data[..n];
+            let x = compress(&mut reused, Format::Deflate, input, &mut actual).expect("compress");
+            let y = compress(
+                &mut Compressor::new(level),
+                Format::Deflate,
+                input,
+                &mut expected,
+            )
+            .expect("compress");
+            assert!(actual[..x] == expected[..y], "level {level:?}, {n} bytes");
+        }
+    }
+}
+
 #[test]
 fn real_block_round_trips() {
     // The vectors repeat the same blocks in three formats; once each is enough.
