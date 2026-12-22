@@ -37,7 +37,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// As [`add`](Self::add), for up to 63 bits.
-    #[cfg(feature = "fast-level1")]
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     #[inline(always)]
     pub(super) fn add_long(&mut self, bits: u64, n: u32) {
         debug_assert!(self.bitcount + n <= 63 && bits >> n == 0);
@@ -51,7 +51,7 @@ impl<'a> BitWriter<'a> {
     /// # Safety
     ///
     /// At least 8 bytes of output are left ([`room`](Self::room)); this uses at most 7.
-    #[cfg(all(feature = "fast-level1", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub(super) unsafe fn add_and_flush_unchecked(&mut self, bits: u64, n: u32) {
         debug_assert!(n <= 56 && bits >> n == 0 && self.bitcount <= 7 && self.room() >= 8);

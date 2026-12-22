@@ -9,8 +9,8 @@
 //! - `branchless` (on by default): on x86-64 CPUs with AVX2 and BMI2, detected at run time,
 //!   data that compresses up to 8:1 is decoded by a branch-free decoder, which is faster on it.
 //!   It adds about 22 KB to each [`Decompressor`]. Elsewhere it has no effect.
-//! - `fast-level1` (off by default, experimental): `Compressor::try_new_fast`, a faster level 1
-//!   for BGZF blocks of long reads.
+//! - `fast-level1` (off by default, experimental): `Compressor::try_new_fast`, which gives the
+//!   bytes that level 1 gives on x86-64 CPUs with AVX2 on every CPU.
 //! - `branchless-always` and `force-portable` are for testing zflate itself.
 
 mod adler32;
@@ -372,6 +372,14 @@ impl Decompressor {
 /// files it is 21-77% faster than libdeflate's level 5, and its output is between 1% smaller
 /// and 1.5% larger. Other data can grow more (CRAM's gzip blocks of unaligned HiFi reads:
 /// 8.8%).
+///
+/// Level 1 depends on the CPU. On x86-64 with AVX2 it has a faster parser for inputs of up to
+/// 65,535 bytes that do not look like BCF or VCF, so **the compressed bytes differ between
+/// CPUs**; what they decompress to does not. On long reads that is 1.9 to 2.5 times as fast, and
+/// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and parts of a file of
+/// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). A compressor
+/// then takes about 1.6 MB, and 1.06 MB elsewhere.
+/// Elsewhere, and for other inputs, level 1 is as libdeflate's.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CompressionLevel(u8);
 
@@ -465,12 +473,10 @@ impl Compressor {
         })
     }
 
-    /// Experimental: a faster level 1 for BAM of long reads, in inputs of up to 65,535 bytes a
-    /// call, such as BGZF blocks; longer ones get the ordinary level 1. With AVX2 it is more
-    /// than twice as fast as level 1 on them, and the output is mostly smaller; with Nanopore
-    /// qualities binned to a few values it was 6% larger. Illumina reads are as fast and 9%
-    /// larger, and BCF and VCF up to 14% larger for little speed. Without AVX2 it is often
-    /// slower than level 1. The output is the same on every CPU.
+    /// Experimental: level 1 as it is on x86-64 CPUs with AVX2 (see [`CompressionLevel`]), on
+    /// every CPU, for the same bytes on all of them. The output depends on the input alone, not
+    /// on the CPU or on earlier calls. Without AVX2 it is often slower than
+    /// [`new`](Self::new)'s level 1.
     ///
     /// # Errors
     ///
@@ -478,6 +484,20 @@ impl Compressor {
     #[cfg(feature = "fast-level1")]
     pub fn try_new_fast() -> Result<Self, AllocError> {
         let deflater = Deflater::try_new_fast().and_then(alloc::try_box);
+        Ok(Self {
+            level: CompressionLevel::new(1).expect("a level"),
+            deflater: deflater.ok_or(AllocError)?,
+        })
+    }
+
+    /// Level 1 as on a CPU without AVX2, for comparing the two in one program.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`] if the system cannot allocate the tables.
+    #[doc(hidden)]
+    pub fn try_new_ordinary_level_1() -> Result<Self, AllocError> {
+        let deflater = Deflater::try_new_ordinary(1).and_then(alloc::try_box);
         Ok(Self {
             level: CompressionLevel::new(1).expect("a level"),
             deflater: deflater.ok_or(AllocError)?,

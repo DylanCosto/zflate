@@ -12,7 +12,7 @@ use super::{
         PRECODE_EXTRA_BITS, PRECODE_LENS_PERMUTATION, length_slot, offset_slot, static_litlen_len,
     },
 };
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 use super::{fast::Chunk, huffman::make_quick_code};
 
 /// A run of literals and the match after it. The block's last sequence has no match
@@ -139,7 +139,7 @@ pub(super) const OPTIMUM_LEN_MASK: u32 = (1 << OPTIMUM_OFFSET_SHIFT) - 1;
 pub(super) enum Body<'a> {
     Sequences(&'a [Sequence]),
     Optimum(&'a [OptimumNode]),
-    #[cfg(feature = "fast-level1")]
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     Chunks(&'a [Chunk]),
 }
 
@@ -250,7 +250,7 @@ impl BlockCoder {
 
     /// As [`finish_block`](Self::finish_block), with codes that are built faster and are only
     /// nearly the best. Compiled for the caller's CPU features.
-    #[cfg(feature = "fast-level1")]
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     #[inline(always)]
     pub(super) fn finish_block_quick(
         &mut self,
@@ -385,7 +385,7 @@ impl BlockCoder {
                     self.write.fill(codes);
                     write_optimum(&mut local, &self.write, data.len(), nodes);
                 }
-                #[cfg(feature = "fast-level1")]
+                #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
                 Body::Chunks(chunks) => tokens::write(&mut local, codes, data, chunks),
             }
             *w = local;
@@ -510,7 +510,7 @@ impl BlockCoder {
 }
 
 /// [`make_quick_code`] for the precode, whose symbols do not fill whole vectors.
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 #[inline(always)]
 fn quick_precode(max_len: u32, freqs: &[u32], lens: &mut [u8], codewords: &mut [u32]) {
     let mut padded = ([0; 32], [0; 32], [0; 32]);
@@ -723,7 +723,7 @@ fn write_match(w: &mut BitWriter<'_>, tables: &WriteTables, length: u32, offset:
 }
 
 /// Writing the fast parser's tokens.
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 mod tokens {
     use super::{Codes, packed, unpacked};
     use crate::deflate::{

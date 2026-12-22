@@ -67,15 +67,9 @@ have it. To leave it out, set `default-features = false`:
 zflate = { git = "https://github.com/DylanCosto/zflate", default-features = false }
 ```
 
-`fast-level1`, off by default, adds an experimental, faster level 1 for BGZF blocks of long
-reads, `Compressor::try_new_fast`. It takes up to 65,535 bytes a call; longer inputs get the
-ordinary level 1. On eight PacBio and Nanopore BAMs, on one CPU with AVX2 (i5-12600K), it
-was 2.1–2.8 times as fast as level 1 and 1.06–1.47 times as fast as ISA-L's level 1, with
-smaller output than ISA-L's. ISA-L also has AVX-512 code, which that CPU cannot run, so the
-comparison says nothing about a CPU with AVX-512. Against level 1, the output was 6–11%
-smaller on seven of the BAMs, but 6% larger on Nanopore reads with binned qualities, 9%
-larger on Illumina BAM and up to 14% larger on BCF and VCF. Without AVX2 it is often slower
-than level 1. Releases up to 1.0.1 do not have it
+`fast-level1`, off by default, adds `Compressor::try_new_fast`, which gives the bytes that
+level 1 gives on x86-64 CPUs with AVX2 on every CPU. Without AVX2 it is often slower than the
+level 1 those CPUs have. Releases up to 1.0.1 do not have it
 ([results](docs/COMPRESSOR-PLAN.md#an-experimental-level-1-for-bam-fast-level1)).
 
 ## Levels
@@ -83,11 +77,24 @@ than level 1. Releases up to 1.0.1 do not have it
 | Level | Method | Size against libdeflate's |
 |---|---|---|
 | 0 | stored blocks | the same |
-| 1 | hash table, greedy | within 0.1%, slightly smaller |
+| 1 | hash table, greedy | within 0.1%, slightly smaller; with AVX2, see below |
 | 2–4 | hash chains, greedy | within 0.05% |
 | 5 | hash chains, lazy, tuned for speed | −1% to +1.5% on BAM, BCF and VCF |
 | 6–9 | hash chains, lazy | within 0.05% |
 | 10–12 | near-optimal parsing | within 0.05% |
+
+On x86-64 CPUs with AVX2, level 1 has another parser for inputs up to 65,535 bytes, such as
+BGZF blocks, unless they look like BCF or VCF. On eight PacBio and Nanopore BAMs, on an
+i5-12600K, it was 1.9–2.5 times as fast as the level 1 of other CPUs and 1.04–1.45 times as
+fast as ISA-L's level 1, with smaller output than ISA-L's. ISA-L also has AVX-512 code, which
+that CPU cannot run, so the comparison says nothing about a CPU with AVX-512. On an AMD Ryzen 9
+9950X, a tester reports about 3 times the speed of libdeflate on two PacBio and Nanopore BAMs,
+with output about 3% smaller. It has costs:
+
+- The compressed bytes depend on the CPU. What they decompress to does not.
+- Illumina BAM is about 9% larger. The long-read BAMs were 6–11% smaller, except one of Nanopore
+  reads with binned qualities: 2% smaller as a whole, but 6% larger in the part timed.
+- A compressor takes about 1.6 MB, not 1.06 MB.
 
 Level 5 searches less deeply than libdeflate's and takes no 3-byte matches: on BAM, BCF and
 VCF it is 1.2–1.8 times as fast as libdeflate's level 5, at about the same size. Other data
