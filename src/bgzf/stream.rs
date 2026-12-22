@@ -21,6 +21,7 @@ use crate::{CompressionLevel, Compressor, DecompressionError, Decompressor};
 
 /// What [`decompress_stream`] found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "a file may be cut off without an error: see `has_eof_marker`"]
 #[non_exhaustive]
 pub struct Decompressed {
     /// The length of the data written.
@@ -47,7 +48,8 @@ pub struct Decompressed {
 ///   [`DecompressionError`].
 /// - [`io::ErrorKind::UnexpectedEof`] if the file is cut off inside a block.
 ///
-/// The data from before the error has been written, but for up to 512 KB just before it.
+/// The data from before the error has been written, but for up to 512 KB just before any damage.
+/// An error of `to` is returned once a read that has begun is done.
 ///
 /// # Panics
 ///
@@ -57,17 +59,19 @@ pub fn decompress_stream(
     mut to: impl Write + Send,
     threads: NonZero<usize>,
 ) -> io::Result<Decompressed> {
-    /// What a batch is taken from: at the usual ratios, about [`BLOCKS`] blocks. It must hold one
-    /// of any size.
+    /// What a batch is taken from: at the usual ratios, about 6 full blocks. It must hold one of
+    /// any size.
     const READ: usize = 160 << 10;
-    /// The most blocks in a batch, so that it is not much larger than others if its data
-    /// compresses very well.
-    const BLOCKS: usize = 2 * BATCH;
+    /// The most data in a batch, so that it is not much larger than others if it compresses very
+    /// well.
+    const DATA: usize = 8 * MAX_BLOCK_SIZE;
 
     let mut len = 0;
     let mut has_eof_marker = false;
     // What was read after the last batch's blocks.
     let mut carry = Vec::new();
+    // Why there is no more to read, if not for the end of the file.
+    let mut failed = None;
     run(
         threads,
         |input: &mut Vec<u8>| {
@@ -75,14 +79,18 @@ pub fn decompress_stream(
             // Room for what `read_to_end` tries to read past the end, too.
             input.reserve(READ + 64);
             input.append(&mut carry);
-            let more = (READ - input.len()) as u64;
-            from.by_ref().take(more).read_to_end(input)?;
-            if input.is_empty() {
-                return Ok(false);
+            if failed.is_none() {
+                let more = (READ - input.len()) as u64;
+                failed = from.by_ref().take(more).read_to_end(input).err();
             }
-            let (_, used) = whole_blocks(input, BLOCKS).map_err(invalid)?;
+            // The blocks from before an error come first.
+            let (_, used) = whole_blocks(input, DATA).map_err(invalid)?;
             if used == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+                return match failed.take() {
+                    Some(error) => Err(error),
+                    None if input.is_empty() => Ok(false),
+                    None => Err(io::ErrorKind::UnexpectedEof.into()),
+                };
             }
             has_eof_marker = input[..used].ends_with(&EOF_MARKER);
             carry.extend_from_slice(&input[used..]);
@@ -91,7 +99,7 @@ pub fn decompress_stream(
         },
         Decompressor::new,
         |decompressor, input, output| {
-            let (blocks, _) = whole_blocks(input, BLOCKS).map_err(invalid)?;
+            let (blocks, _) = whole_blocks(input, usize::MAX).map_err(invalid)?;
             output.resize(blocks.iter().map(Block::data_len).sum(), 0);
             let mut rest = &mut output[..];
             for blocks in blocks.chunks(BATCH) {
@@ -253,7 +261,10 @@ where
 {
     /// Works on batches until there are no more: what each thread does.
     fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
-        let _guard = StopOnPanic(self);
+        let _guard = StopOnPanic {
+            shared: self,
+            panicking: thread::panicking(),
+        };
         let mut state = None;
         let mut data = Vec::new();
         while let Some((batch, read)) = self.read(scope, &mut data) {
@@ -354,14 +365,18 @@ impl<R, N, K, W> Shared<R, N, K, W> {
 
 /// Stops the other threads if the one that has it panics: its batch never comes, and they must
 /// not wait for it.
-struct StopOnPanic<'a, R, N, K, W>(&'a Shared<R, N, K, W>);
+struct StopOnPanic<'a, R, N, K, W> {
+    shared: &'a Shared<R, N, K, W>,
+    /// Whether it was panicking already: the caller may be a destructor that saves a file.
+    panicking: bool,
+}
 
 impl<R, N, K, W> Drop for StopOnPanic<'_, R, N, K, W> {
     fn drop(&mut self) {
-        if thread::panicking() {
-            let output = self.0.output.lock();
+        if thread::panicking() && !self.panicking {
+            let output = self.shared.output.lock();
             output.unwrap_or_else(PoisonError::into_inner).stopped = true;
-            self.0.room.notify_all();
+            self.shared.room.notify_all();
         }
     }
 }

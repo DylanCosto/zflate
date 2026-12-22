@@ -3,10 +3,15 @@
 //! readers and writers that are slow, fail or panic.
 
 use std::{
+    collections::HashSet,
     io::{self, Read, Write},
     num::NonZero,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{ThreadId, current},
     time::Duration,
 };
 
@@ -314,8 +319,8 @@ fn readers_and_writers_may_be_slow_and_may_fail() {
     for n in [1, 2, 6] {
         let n = threads(n);
         let mut out = Vec::new();
-        decompress_stream(drip(&file, || Ok(0)), &mut out, n).expect("no error");
-        assert!(out == data);
+        let found = decompress_stream(drip(&file, || Ok(0)), &mut out, n).expect("no error");
+        assert!(out == data && found.has_eof_marker);
         out.clear();
         compress_stream(drip(&data, || Ok(0)), &mut out, LEVEL_1, n).expect("no error");
         assert!(out == file);
@@ -349,6 +354,144 @@ fn readers_and_writers_may_be_slow_and_may_fail() {
         let error = compress_stream(&data[..], &mut to, LEVEL_1, n).expect_err("fails");
         assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
+}
+
+/// The blocks that were read before a failure are not lost with it, however much data they hold,
+/// and nothing is read after it.
+#[test]
+fn what_was_read_before_a_failure_is_written() {
+    struct FailsOnce<'a>(&'a [u8], bool);
+    impl Read for FailsOnce<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.1, "read again after an error");
+            if self.0.is_empty() {
+                self.1 = true;
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            self.0.read(out)
+        }
+    }
+    for data in [vec![0; 40_000_000], Rng(11).bases(2_000_000)] {
+        let file = compress(&data, CompressionLevel::DEFAULT, threads(4));
+        for n in [1, 4] {
+            let mut out = Vec::new();
+            let result = decompress_stream(FailsOnce(&file, false), &mut out, threads(n));
+            let error = result.expect_err("fails");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            assert!(out == data, "{} of {} bytes", out.len(), data.len());
+        }
+    }
+}
+
+/// A file with a block for each record, as some writers make, is not read a few bytes at a time.
+#[test]
+fn small_blocks_are_taken_many_at_a_time() {
+    struct Calls<'a>(&'a [u8], &'a AtomicUsize);
+    impl Read for Calls<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read(out)
+        }
+    }
+    let data = Rng(12).bases(1_000_000);
+    let mut compressor = Compressor::new(LEVEL_1);
+    let mut block = vec![0; MAX_BLOCK_SIZE];
+    let mut file = Vec::new();
+    for record in data.chunks(100) {
+        let size = compress_block(&mut compressor, record, &mut block).expect("fits");
+        file.extend_from_slice(&block[..size]);
+        file.extend_from_slice(&EOF_MARKER);
+    }
+    let calls = AtomicUsize::new(0);
+    let mut out = Vec::new();
+    let found = decompress_stream(Calls(&file, &calls), &mut out, threads(4)).expect("no error");
+    assert!(out == data && found.has_eof_marker);
+    let calls = calls.into_inner();
+    assert!(calls < 50, "{calls} calls for {} bytes", file.len());
+}
+
+/// More than one thread is used, but not more than were given, and `to` is flushed.
+#[test]
+fn the_threads_given_are_used() {
+    struct Shared<'a>(&'a [u8], &'a Mutex<HashSet<ThreadId>>);
+    impl Read for Shared<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_micros(500));
+            self.1.lock().expect("no panic").insert(current().id());
+            self.0.read(out)
+        }
+    }
+    struct Flushed(bool);
+    impl Write for Flushed {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = false;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0 = true;
+            Ok(())
+        }
+    }
+    let data = Rng(13).bases(10_000_000);
+    for n in [1, 3] {
+        let ids = Mutex::new(HashSet::new());
+        let mut to = Flushed(false);
+        compress_stream(Shared(&data, &ids), &mut to, LEVEL_1, threads(n)).expect("no error");
+        let used = ids.into_inner().expect("no panic").len();
+        assert!(used <= n && (used > 1) == (n > 1), "{used} threads of {n}");
+        assert!(to.0, "not flushed");
+    }
+}
+
+/// A destructor may save a file while its thread panics: that panic is not the stream's.
+#[test]
+fn a_stream_works_while_its_thread_panics() {
+    struct Save<'a>(&'a [u8], &'a mut Vec<u8>);
+    impl Drop for Save<'_> {
+        fn drop(&mut self) {
+            compress_stream(
+                self.0,
+                &mut *self.1,
+                CompressionLevel::new(6).expect("a level"),
+                threads(8),
+            )
+            .expect("no error");
+        }
+    }
+    let data = Rng(14).bases(1_000_000);
+    let file = compress(
+        &data,
+        CompressionLevel::new(6).expect("a level"),
+        threads(4),
+    );
+    for round in 0..20 {
+        let mut saved = Vec::new();
+        let call = AssertUnwindSafe(|| {
+            let _save = Save(&data, &mut saved);
+            panic!("the caller's");
+        });
+        assert!(catch_unwind(call).is_err());
+        assert!(saved == file, "round {round}: {} bytes", saved.len());
+    }
+}
+
+/// A panic must wake the thread that waits for room to read more.
+#[test]
+fn a_panic_of_a_slow_writer_is_passed_on() {
+    struct Late;
+    impl Write for Late {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(300));
+            panic!("the writer's");
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let data = vec![0; 40_000_000];
+    let call =
+        AssertUnwindSafe(|| compress_stream(&data[..], Late, CompressionLevel::NONE, threads(3)));
+    assert!(catch_unwind(call).is_err());
 }
 
 /// A panic comes out of the call, rather than leaving the other threads waiting.
@@ -574,10 +717,11 @@ fn data_that_compresses_well_comes_in_small_parts() {
         }
     }
     let data = vec![0; 40_000_000];
-    let file = compress(&data, CompressionLevel::DEFAULT, threads(4));
+    let file = compress(&data, CompressionLevel::BEST, threads(4));
     assert!(file.len() < 1 << 16, "{} bytes", file.len());
     let mut parts = Parts(0, 0);
-    decompress_stream(&file[..], &mut parts, threads(4)).expect("no error");
+    let found = decompress_stream(&file[..], &mut parts, threads(4)).expect("no error");
+    assert_eq!(found.len, data.len() as u64);
     assert_eq!(parts.0, data.len());
     assert!(parts.1 <= 8 * MAX_BLOCK_SIZE, "{} bytes", parts.1);
 }

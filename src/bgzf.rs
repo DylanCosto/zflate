@@ -52,6 +52,7 @@
 mod stream;
 
 use std::{
+    fmt,
     num::NonZero,
     sync::{
         Mutex,
@@ -96,7 +97,7 @@ const MAX_EXPANSION: usize = 258 * 4;
 const BATCH: usize = 4;
 
 /// One BGZF block, found but not decompressed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Block<'a> {
     deflate: &'a [u8],
     crc32: u32,
@@ -193,6 +194,15 @@ impl<'a> Block<'a> {
     /// that does not fit in `out`, which has the length in the footer, is damaged too.
     fn is_intact(&self, result: Result<usize, DecompressionError>, out: &[u8]) -> bool {
         result == Ok(self.data_len) && crc32(0, out) == self.crc32
+    }
+}
+
+impl fmt::Debug for Block<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Block")
+            .field("size", &self.size)
+            .field("data_len", &self.data_len)
+            .finish_non_exhaustive()
     }
 }
 
@@ -304,18 +314,31 @@ fn compress_batch(compressor: &mut Compressor, data: &[u8], out: &mut [u8]) -> u
 /// # Errors
 ///
 /// [`DecompressionError::BadData`] if anything in `file` is not a BGZF block, or a block is
-/// damaged or cut off.
+/// damaged or cut off, and [`DecompressionError::InsufficientSpace`] if there is no memory for as
+/// much data as the blocks say they hold. That can be 1,032 times as much as `file`: for a file
+/// from a source you do not trust, [`decompress_stream`] takes little memory whatever it says.
 ///
 /// # Panics
 ///
 /// If the decompressors cannot be allocated.
 pub fn decompress(file: &[u8], threads: NonZero<usize>) -> Result<Vec<u8>, DecompressionError> {
-    let (blocks, used) = whole_blocks(file, usize::MAX)?;
+    // The most that fits in memory at all, for the sum not to overflow on a 32-bit system.
+    let most = isize::MAX as usize;
+    let (blocks, used) = whole_blocks(file, most)?;
     if used < file.len() {
-        return Err(DecompressionError::BadData);
+        // Either a block too many, or one that is cut off.
+        return Err(match Block::split_from(&file[used..])? {
+            Some(_) => DecompressionError::InsufficientSpace,
+            None => DecompressionError::BadData,
+        });
     }
+    let len = blocks.iter().map(Block::data_len).sum();
+    // A damaged file can claim far more than there is memory for, which `vec!` would abort on.
+    Vec::<u8>::new()
+        .try_reserve_exact(len)
+        .map_err(|_| DecompressionError::InsufficientSpace)?;
     // Cleared by the system, a page at a time as the threads write to it, not here.
-    let mut data = vec![0; blocks.iter().map(Block::data_len).sum()];
+    let mut data = vec![0; len];
     let mut rest = &mut data[..];
     let mut outs = Vec::with_capacity(blocks.len());
     for block in &blocks {
@@ -338,14 +361,16 @@ pub fn decompress(file: &[u8], threads: NonZero<usize>) -> Result<Vec<u8>, Decom
     Ok(data)
 }
 
-/// The whole blocks at the start of `bytes`, but at most `most`, and their length. A block that is
-/// cut off may follow them.
+/// The whole blocks at the start of `bytes`, and their length: as many as have at most `most`
+/// bytes of data, which is enough for one. A block that is cut off may follow them.
 fn whole_blocks(bytes: &[u8], most: usize) -> Result<(Vec<Block<'_>>, usize), DecompressionError> {
     let mut blocks = Vec::new();
-    let mut used = 0;
-    while blocks.len() < most
-        && let Some(block) = Block::split_from(&bytes[used..])?
-    {
+    let (mut used, mut room) = (0, most);
+    while let Some(block) = Block::split_from(&bytes[used..])? {
+        let Some(left) = room.checked_sub(block.data_len) else {
+            break;
+        };
+        room = left;
         used += block.size;
         blocks.push(block);
     }
