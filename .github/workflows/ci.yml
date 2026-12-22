@@ -38,6 +38,9 @@ jobs:
       - run: cargo test --release --locked
       # The portable code, which a CPU with BMI2 and the SIMD extensions never dispatches to.
       - run: cargo test --release --locked --features force-portable
+      # The experimental decoder: as it would be used, and for every stream.
+      - run: cargo test --release --locked --features branchless
+      - run: cargo test --locked --features branchless-always
 
   msrv:
     name: clippy and tests on the minimum supported Rust (1.91.0)
