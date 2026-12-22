@@ -2,7 +2,7 @@
 
 *Written 2026-11-06 and updated with the first review's suggestions (§5.8), the long-read
 work (§5.9), a layout finding (§5.10), an attempt at 150% (§5.11), the second review's
-experiments (§5.12), Apple silicon (§5.13, §5.14) and an experimental branch-free decoder
+experiments (§5.12), Apple silicon (§5.13, §5.14) and a branch-free decoder
 (§5.18). It records what failed as well as what worked, with the numbers. Commit hashes in these documents refer to zflate's development history before its public release; the public repository starts from that code as one commit.*
 
 ## 1. Summary
@@ -57,9 +57,10 @@ possible on long-read BAMs (ONT, PacBio HiFi).
 - **Apple silicon** (§5.13, M4 Pro): one block at a time 115–121% on long-read BAMs;
   `deflate_decompress_batch`, two blocks at once, 142–150% with the CRC check. On Arm
   the CRC32 is 7–17% ahead of libdeflate from 2 KiB up.
-- **An experimental branch-free decoder** (§5.18) is 5–25% faster than this one on BAM files
+- **A branch-free decoder** (§5.18) is 5–25% faster than the ordinary one on BAM files
   on an i5-12600K, and 7–40% faster on BAM, BCF and VCF files on a Xeon Gold 5418Y. It is
-  x86-64 only and off unless the `branchless` feature is on.
+  x86-64 only, and used by default since 2026-12-21, through the `branchless` feature. The other
+  x86-64 figures in this summary are the ordinary decoder's.
 - **Since done**: the compressor, all 13 levels (`COMPRESSOR-PLAN.md`), and pasta's switch
   from libdeflate to zflate for decompression, compression and CRC32, with the batch
   decoder in its multithreaded BGZF reader on Arm.
@@ -1022,11 +1023,11 @@ sums, with all-`0xff` and pseudorandom bytes; the suite passes in debug and rele
 with `force-portable`, and with Rust 1.91; `clippy -D warnings` is clean for x86-64 and for
 Arm (Linux and macOS, 1.91 and stable). The Arm versions were compiled but not run.
 
-### 5.18 An experimental branch-free decoder (x86-64)
+### 5.18 A branch-free decoder (x86-64)
 
 The usual loop has to predict whether a literal or a match comes next, and on BAM data it
-often can't. The `branchless` feature turns on a second decoder (`src/inflate/steps.rs`) in
-which most table entries take the same instructions: write two literal bytes, copy 32 bytes,
+often can't. The `branchless` feature, on by default, adds a second decoder
+(`src/inflate/steps.rs`) in which most table entries take the same instructions: write two literal bytes, copy 32 bytes,
 advance. For literals the copy has no effect. The idea is from the zlib example of
 [Rattle](https://github.com/anthropics/rattle); the implementation is independent.
 
@@ -1130,8 +1131,13 @@ rest without a trace.
   damaged ones the result was always the ordinary decoder's. 47,000 of the valid and 187,000
   of the damaged streams ran under AddressSanitizer, with no errors.
 
-**Not done.** It has not been timed on AMD CPUs, checked on a whole Illumina genome, or run with
-the fuzz targets.
+- **Fuzzing** (2026-12-22, i5-12600K): the `inflate` target, which compares every result with
+  libdeflate's, for 2.99 million runs under AddressSanitizer, 1.29 million of them with the
+  default features and 1.70 million with `branchless-always`, from 540 small zlib, gzip and
+  raw streams: no failures. This decoder decoded about a third of the inputs that the fuzzer
+  kept from one `branchless-always` run; the rest are mostly damaged.
+
+**Not done.** It has not been timed on AMD CPUs or checked on a whole Illumina genome.
 
 ## 6. Where zflate's lead comes from, and its limits
 
@@ -1184,7 +1190,7 @@ the fuzz targets.
 
 - The Apple silicon work (§5.13) is in `main`.
 - Benchmarks: `benches/codec.rs`, `benches/crc32.rs`, `benches/adler32.rs`;
-  `examples/compare.rs` for the experimental decoder (§5.18); profiling example
+  `examples/compare.rs` for the branch-free decoder (§5.18); profiling example
   `examples/profile.rs` (modes `zflate`, `libdeflate`, `zflate+crc`, `libdeflate+crc`,
   and `zflate-batch`, `zflate-batch+crc`, with `BATCH` blocks per call).
 - The code of the reverted experiments, the measurement scripts and the ISA-L comparison

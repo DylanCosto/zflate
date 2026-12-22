@@ -1,4 +1,4 @@
-//! Times the ordinary decoder, the experimental branch-free one and libdeflate on the BGZF
+//! Times the ordinary decoder, the branch-free one and libdeflate on the BGZF
 //! blocks of each file, taking turns in a new order each round, and checks every output.
 //!
 //! `cargo run --release --example compare -- [rounds] <file>...`
@@ -9,7 +9,7 @@ mod corpus;
 use std::hint::black_box;
 use std::time::Instant;
 
-const NAMES: [&str; 3] = ["libdeflate", "zflate", "branchless"];
+const NAMES: [&str; 3] = ["libdeflate", "ordinary", "branchless"];
 
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
@@ -18,15 +18,17 @@ fn main() {
         .map_or(9, |a| a.parse().expect("rounds"));
     println!(
         "{:<18} {:>6} {:>10} {:>10} {:>10}  {:>9} {:>9}",
-        "file", "ratio", NAMES[0], NAMES[1], NAMES[2], "vs zflate", "vs libd."
+        "file", "ratio", NAMES[0], NAMES[1], NAMES[2], "vs ord.", "vs libd."
     );
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     for path in args {
         // SAFETY: nothing else in this process reads or writes the environment.
         unsafe { std::env::set_var("ZFLATE_CORPUS", &path) };
         let file = corpus::files().pop().expect("corpus file");
-        let mut z = zflate::Decompressor::new();
-        z.enable_branchless().unwrap();
+        let mut ordinary = zflate::Decompressor::new();
+        ordinary.set_branchless(false).unwrap();
+        let mut branchless = zflate::Decompressor::new();
+        branchless.set_branchless(true).unwrap();
         let mut l = libdeflater::Decompressor::new();
         let mut out = vec![0; 65_536];
         let mut run = |which: usize, check: bool| {
@@ -35,8 +37,10 @@ fn main() {
                 let out = &mut out[..b.len];
                 let n = match which {
                     0 => l.deflate_decompress(&b.deflate, out).unwrap(),
-                    1 => z.deflate_decompress(&b.deflate, out).unwrap(),
-                    _ => z.deflate_decompress_branchless(&b.deflate, out).unwrap(),
+                    1 => ordinary.deflate_decompress(&b.deflate, out).unwrap(),
+                    _ => branchless
+                        .deflate_decompress_branchless(&b.deflate, out)
+                        .unwrap(),
                 };
                 if check {
                     assert_eq!((n, zflate::crc32(0, &out[..n])), (b.len, b.crc32));

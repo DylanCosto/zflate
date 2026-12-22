@@ -3,6 +3,13 @@
 //! The API follows libdeflate's: whole buffers in, whole buffers out, no streaming. That is what
 //! lets libdeflate skip the bookkeeping a streaming inflater needs, and it is all BGZF and CRAM
 //! need.
+//!
+//! # Features
+//!
+//! - `branchless` (on by default): on x86-64 CPUs with AVX2 and BMI2, detected at run time,
+//!   data that compresses up to 8:1 is decoded by a branch-free decoder, which is faster on it.
+//!   It adds about 22 KB to each [`Decompressor`]. Elsewhere it has no effect.
+//! - `branchless-always` and `force-portable` are for testing zflate itself.
 
 mod adler32;
 mod alloc;
@@ -80,7 +87,7 @@ pub struct Decompressor {
     tables_b: Option<Box<Tables>>,
     /// Each stream's result in the batch decoder, kept to reuse its allocation.
     batch_done: Vec<Option<Inflated>>,
-    /// The experimental decoder's tables, if the CPU can run it.
+    /// The branch-free decoder's tables, if the CPU can run it.
     #[cfg(target_arch = "x86_64")]
     steps: Option<Box<inflate::steps::Steps>>,
 }
@@ -142,23 +149,27 @@ impl Decompressor {
         })
     }
 
-    /// Makes the experimental branch-free decoder's tables where the CPU can run it, without
-    /// the feature that turns it on, for comparing the two in one program.
+    /// Turns the branch-free decoder on, where the CPU can run it, or off, whatever the
+    /// features say, for comparing the two in one program.
     ///
     /// # Errors
     ///
-    /// [`AllocError`] if the system cannot allocate the tables.
+    /// [`AllocError`] if the system cannot allocate its tables.
     #[doc(hidden)]
-    pub fn enable_branchless(&mut self) -> Result<(), AllocError> {
+    pub fn set_branchless(&mut self, on: bool) -> Result<(), AllocError> {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = on;
         #[cfg(target_arch = "x86_64")]
-        if self.steps.is_none() && inflate::steps::available() {
+        if !on {
+            self.steps = None;
+        } else if self.steps.is_none() && inflate::steps::available() {
             self.steps = Some(inflate::steps::Steps::try_new().ok_or(AllocError)?);
         }
         Ok(())
     }
 
-    /// [`Self::deflate_decompress`] by the experimental branch-free decoder, where its tables
-    /// are there: see [`Self::enable_branchless`].
+    /// [`Self::deflate_decompress`] by the branch-free decoder, where its tables
+    /// are there: see [`Self::set_branchless`].
     #[doc(hidden)]
     pub fn deflate_decompress_branchless(
         &mut self,

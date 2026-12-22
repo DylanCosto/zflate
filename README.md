@@ -55,6 +55,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `Decompressor::deflate_decompress_batch` takes several independent streams, such as a
   file's BGZF blocks. On 64-bit Arm it decodes two at a time.
 
+## Features
+
+`branchless`, on by default, decodes with a branch-free decoder on x86-64 CPUs with AVX2 and
+BMI2. On the BAM files measured it is 5–40% faster than zflate's ordinary decoder, which still
+decodes data that compresses more than 8:1, and everything on other CPUs. The results and
+errors are the same. It adds about 22 KB to each `Decompressor`. Releases up to 1.0.1 do not
+have it. To leave it out, set `default-features = false`:
+
+```toml
+zflate = { git = "https://github.com/DylanCosto/zflate", default-features = false }
+```
+
 ## Levels
 
 | Level | Method | Size against libdeflate's |
@@ -94,6 +106,9 @@ The largest gains over libdeflate 1.26, one core, on the BGZF blocks of public g
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has every result, per file and level, including where
 zflate is slower; [`docs/PERFORMANCE-LOG.md`](docs/PERFORMANCE-LOG.md) records how they were
 measured and every change tried on the way.
+
+The x86-64 decompression rows are the ordinary decoder's; the branch-free one's are in the
+[performance log](docs/PERFORMANCE-LOG.md#518-a-branch-free-decoder-x86-64).
 
 ## Safety and testing
 
