@@ -87,7 +87,9 @@ On x86-64 CPUs with AVX2, level 1 has another parser for inputs up to 65,535 byt
 BGZF blocks, unless they look like BCF or VCF. On eight PacBio and Nanopore BAMs, on an
 i5-12600K, it was 1.9–2.5 times as fast as the level 1 of other CPUs and 1.04–1.45 times as
 fast as ISA-L's level 1, with smaller output than ISA-L's. ISA-L also has AVX-512 code, which
-that CPU cannot run, so the comparison says nothing about a CPU with AVX-512. It has costs:
+that CPU cannot run, so the comparison says nothing about a CPU with AVX-512. On an AMD Ryzen 9
+9950X, a tester reports about 3 times the speed of libdeflate on two PacBio and Nanopore BAMs,
+with output about 3% smaller. It has costs:
 
 - The compressed bytes depend on the CPU. What they decompress to does not.
 - Illumina BAM is about 9% larger. The long-read BAMs were 6–11% smaller, except one of Nanopore

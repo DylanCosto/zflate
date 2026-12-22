@@ -421,19 +421,22 @@ Raw HiFi and ONT come out 6–11% smaller than at level 1 at 2.5–2.8 times the
 of level 6's size at about 6 times its speed. Two conditions: if the qualities are binned, ONT
 output can be larger (in the part timed, 6% more than level 1's and 18% more than level 6's), so
 choose by whether size or speed matters; and on another CPU, measure first, since only Alder Lake
-has been. Without AVX2, keep an ordinary level.
+and Zen 5 have been tried. Without AVX2, keep an ordinary level.
 
 *In the crate:* yes. Level 1 uses it where the CPU has AVX2 and the input fits, because long reads
 are what zflate is tuned for first. Its costs:
 
 - Level 1 gives different bytes on different machines. `try_new_fast` gives the same on all.
 - A level 1 compressor takes about 1.6 MB, not 1.06 MB.
-- Illumina BAM is about 9% larger, and parts of binned ONT up to 6%. Of the 24 other long-read BAMs above, 17 are
-  smaller, by 1–12%, and three up to 2% larger. The other four are 6–9% larger; their reads are
-  short (90–240 bases on average).
-- It has been measured on one microarchitecture (Alder Lake), not on AMD, nor on a CPU with
-  AVX-512. AMD's gathers and store forwarding differ.
-  Without AVX2, and on aarch64, level 1 is as before: the portable code is often slower.
+- Illumina BAM is about 9% larger, and parts of binned ONT up to 6%. Of the 24 other long-read
+  BAMs above, 17 are smaller, by 1–12%, and three up to 2% larger. The other four are 6–9% larger;
+  their reads are short (90–240 bases on average).
+- The measurements here are from one microarchitecture (Alder Lake). On Zen 5 (Ryzen 9 9950X,
+  Linux under WSL) a tester reports level 1 at about 3 times libdeflate's speed, with output about
+  3% smaller, on one PacBio and one Nanopore BAM. On Alder Lake it was 2.7–2.9 times on long reads,
+  so AMD's gathers did not cost it its lead there. That report has no comparison with ISA-L. Older
+  AMD CPUs, whose gathers are slower, and Xeons have not been tried.
+- Without AVX2, and on aarch64, level 1 is as before: the portable code is often slower.
 - Which inputs are BCF or VCF is a guess that has been wrong on new kinds of files (above). A
   wrong one costs up to 15% in size, or half of the speed.
 
