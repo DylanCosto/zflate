@@ -293,9 +293,10 @@ Pro it is still faster: level 1 went from 96–98% of libdeflate to 107% (HiFi B
 
 ISA-L 2.32.1's level 1 is 1.9–2.1 times as fast as zflate's on BAM, with output 1–9% larger. The
 feature `fast-level1` adds `Compressor::try_new_fast`, a greedy level 1 for inputs up to 65,535
-bytes a call. It is tuned for long reads, on which it is faster than ISA-L's on every BAM measured, with
-smaller output; where a setting traded one kind of data for another, long reads decided. The
-ordinary level 1 gives the same bytes as before, and compresses longer inputs for this one too.
+bytes a call. It is tuned for long reads: on the eight BAMs below it is faster than ISA-L's, with
+smaller output. Where a setting traded one kind of data for another, long reads decided. The
+ordinary level 1 gives the same bytes as before, and compresses longer inputs for this one too,
+and those that look like BCF or VCF (below).
 
 **The comparison with ISA-L is for AVX2 only.** The i5-12600K has no AVX-512, which ISA-L has code
 for and zflate has not, so on a Xeon such as Sapphire Rapids ISA-L may be ahead: that has not
@@ -339,7 +340,7 @@ Against the levels in ordinary use (4 MB of each file, 5 processes):
 | PacBio, binned (`pb.safe`) | 3.5×, −1.7% | 3.6×, +0.4% | 5.4×, +0.7% |
 | ONT, binned (`ont.safe`) | 3.4×, +12.1% | 3.4×, +15.8% | 4.9×, +18.4% |
 
-Other data, which nothing was tuned for (10 processes):
+Other data, which nothing was tuned for (10 processes, before BCF and VCF went to level 1):
 
 | File | Level 1, MiB/s | ISA-L 1 | Fast | Fast / ISA-L | Size | Fast / level 1 | Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -359,6 +360,58 @@ Without AVX2 (the portable code, on the same x86-64 CPU) it is 0.75–1.18 times
 on long-read BAMs, 0.79–0.87 on Illumina's and 0.35–0.62 on variants. A compressor takes about
 1.6 MB, against 1.06 for level 1.
 
+**BCF and VCF go to the ordinary level 1.** On them the fast parser's output is up to 15% larger
+than level 1's, and on large cohorts it is no faster. `variants.rs` looks at 256 pieces of 8 bytes,
+evenly spaced, and gives the block to level 1 if they look like either format. The choice depends
+on the block alone. It takes about 0.4–1.1% of the parser's time on BAM, where it mostly stops
+early, and 2–3.5% on variants.
+
+The sample must come first. A block of a cohort's VCF takes level 1 roughly 220,000 cycles, and
+giving up after the search for candidates would cost some 30% of that again. Nor can the
+sample ask how well the block compresses: Illumina BAM (+8.8% size, 2.4 times level 1's speed) and
+a BCF of eight samples (+13%, 2.1 times) make the same trade, with as many repeats in both. So it
+recognises the formats:
+
+- VCF is text with at least 1% of `\t;=|:/`. Long inserted sequences have fewer, and stay with
+  the fast parser, which makes them smaller.
+- BCF has almost none of the bytes `82`, `84` and `88`, which are pairs of bases in BAM. That
+  leaves the parts of a BAM block with no bases near. BCF has zeros from its fixed fields, well over
+  twice as many as ones (methylation's `ML` tags have as many ones), among other small numbers
+  (a basecaller's move table has nothing else), and few commas (`MM` tags are full of them). Or
+  nearly all of it is genotypes, whose phase bit repeats every second byte (in the qualities of
+  poor Nanopore reads, which use the same values, it does not).
+
+Speed and size with it, per-block best times, 200 blocks from each file, 4 to 8 processes:
+
+| | Files | To level 1 | Speed / level 1 | Size |
+|---|---:|---:|---:|---:|
+| VCF and BCF, for choosing the rule | 10 | 100%, but 62% of `sniffles-sv` | 0.97–1.00×, 1.21× | 0.00%, −4.6% |
+| VCF and BCF, others | 26 | 93–100% | 0.97–1.01× | −1.1% to +0.09% |
+| Synthetic BCF (4,000 samples, haploid, 16-bit genotypes) | 4 | 97–100% | 0.95–0.98× | 0.00% to +0.44% |
+
+| Against the fast level without it | Files | To level 1 | Speed | Size |
+|---|---:|---:|---:|---:|
+| The eight long-read BAMs above | 8 | 0–0.5% | 0.980–0.992× | up to +0.04% |
+| Other long-read BAMs | 24 | 0–1.5% | 0.974–1.00× | up to +0.02% |
+| Illumina and other short reads | 6 | 0–1% | 0.973–0.994× | the same or smaller |
+
+By the same measure it is still ahead of ISA-L's level 1 on the eight (1.07–1.34×), and on 22 of the
+24 others: not on assembled contigs (0.84×), and level with it on one of subtelomeres (1.00×).
+`benches/isal`, which times whole passes, puts the closest of the eight at 1.04–1.05× (`ont.safe`,
+1.05–1.06× before; 1.02–1.03× on its middle 4 MB) and 1.06× (`pb.safe`), and the others at
+1.22–1.45×.
+
+"Others" is not one clean test. The rule was fixed on 20 files and then met all targets on 17
+unseen variant files, but sent 73% and 12% of two Nanopore files' blocks to level 1 (move tables).
+Two more rounds of unseen files each found one more kind: BCFs with missing and haploid genotypes,
+and very poor ultra-long reads. So some of the "others" changed the rule. After its last change,
+only its choices were checked on unseen files, 32 BAMs: at most 2.2% of blocks went to level 1, or
+the header alone in three files of about 20 blocks.
+
+It gives up speed where size was not the problem. On gVCF and on callers' VCFs the fast parser is
+2.5–3 times as fast as level 1, with output from 9% larger to 1% smaller by the file. Illumina
+FASTQ and SAM text have as many separators as VCF, and go to level 1 too.
+
 **Should it be the default?**
 
 *In a pipeline that writes long-read BAM:* yes, as that pipeline's own choice, on CPUs with AVX2.
@@ -370,13 +423,12 @@ keep an ordinary level.
 
 *In the crate, as level 1 for everyone, or chosen automatically:* no.
 
-- Against level 1 its output is 9% larger on Illumina BAM, 6% on binned ONT and up to 14% on BCF
-  and VCF. On variants it buys little speed with that.
+- Against level 1 its output is 9% larger on Illumina BAM and 6% on binned ONT.
 - It has been measured on one microarchitecture. AMD's gathers and store forwarding differ, and
   aarch64 gets the portable code, which on x86-64 is often slower than level 1.
 - Choosing by CPU would make the same call give different bytes on different machines, and
-  choosing by content needs a detector that is itself a risk: the first version of this parser
-  that beat ISA-L doubled one VCF's size (below).
+  choosing by content is a guess that has been wrong on new kinds of files (above). A wrong one
+  costs up to 15% in size, or half of the speed.
 - Only inputs up to 65,535 bytes are covered.
 
 So it stays a constructor of its own, which the writer that knows its data can call.
@@ -461,5 +513,5 @@ either is all literals, and 2,500 (`MATCHED_SPLIT_COST`) where both have matches
 the second, PacBio output is another 0.2–0.4% smaller, but single runs on `pb.safe` were slower
 than ISA-L; at 500 and 1,000, it is 2% smaller, and `pb.safe` no faster than ISA-L.
 
-**Not done:** variant files; other CPUs; AVX-512; NEON; a lazy parse, which the first version had
-(0.4–1.7% smaller, 11–17% slower).
+**Not done:** a fast parser for variant files; other CPUs; AVX-512; NEON; a lazy parse, which the
+first version had (0.4–1.7% smaller, 11–17% slower).

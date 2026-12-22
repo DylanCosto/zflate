@@ -466,11 +466,12 @@ impl Compressor {
     }
 
     /// Experimental: a faster level 1 for BAM of long reads, in inputs of up to 65,535 bytes a
-    /// call, such as BGZF blocks; longer ones get the ordinary level 1. With AVX2 it is more
-    /// than twice as fast as level 1 on them, and the output is mostly smaller; with Nanopore
-    /// qualities binned to a few values it was 6% larger. Illumina reads are as fast and 9%
-    /// larger, and BCF and VCF up to 14% larger for little speed. Without AVX2 it is often
-    /// slower than level 1. The output is the same on every CPU.
+    /// call, such as BGZF blocks. Longer ones get the ordinary level 1, and so do those that look
+    /// like BCF or VCF in a sample of their bytes. With AVX2 it is 1.9 to 2.5 times as fast as
+    /// level 1 on long reads, and the output is mostly smaller; with Nanopore qualities binned to
+    /// a few values it was 6% larger. Illumina reads are as fast and 9% larger. Without AVX2 it is
+    /// often slower than level 1. The output depends on the input alone, not on the CPU or on
+    /// earlier calls.
     ///
     /// # Errors
     ///

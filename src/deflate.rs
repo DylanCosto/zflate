@@ -13,6 +13,8 @@ mod near_optimal;
 mod parse;
 mod split;
 mod tables;
+#[cfg(feature = "fast-level1")]
+mod variants;
 
 use crate::alloc::try_box;
 
@@ -33,7 +35,8 @@ enum Strategy {
     Stored,
     /// Level 1.
     Fastest(HashTable),
-    /// The experimental level 1 for short inputs, and the ordinary one for the rest.
+    /// The experimental level 1 for short inputs that do not look like variants, and the
+    /// ordinary one for the rest.
     #[cfg(feature = "fast-level1")]
     FastShort(fast::Fast, HashTable),
     /// Levels 2 to 4.
@@ -148,7 +151,9 @@ impl Deflater {
                 parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
             }
             #[cfg(feature = "fast-level1")]
-            Strategy::FastShort(fast, _) if data.len() <= SMALL_INPUT_MAX => {
+            Strategy::FastShort(fast, _)
+                if data.len() <= SMALL_INPUT_MAX && !variants::look_like_variants(data) =>
+            {
                 fast.compress(&mut ctx.coder, data, &mut w);
             }
             #[cfg(feature = "fast-level1")]

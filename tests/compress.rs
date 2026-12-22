@@ -280,8 +280,9 @@ fn fast_level_1_edges() {
     round_trip(experimental(), &inputs, &[Format::Deflate]);
 }
 
-/// VCF lines of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of odd
-/// positions only made this three times as large as level 1 does.
+/// Lines as in a VCF of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of
+/// odd positions only made this three times as large as level 1 does. The separators are not
+/// VCF's, with which the ordinary level 1 would get them.
 #[cfg(feature = "fast-level1")]
 #[test]
 fn fast_level_1_finds_genotypes() {
@@ -293,9 +294,9 @@ fn fast_level_1_finds_genotypes() {
         data.extend(format!("chr22\t{pos}\t22:{pos}:G:T\tG\tT\t.\t.\tAC={count}\tGT").bytes());
         for _ in 0..500 {
             data.extend(match rng.next() % 300 {
-                0 => b"\t0|1",
-                1 => b"\t1|0",
-                _ => b"\t0|0",
+                0 => b"_0-1",
+                1 => b"_1-0",
+                _ => b"_0-0",
             });
         }
         data.push(b'\n');
@@ -306,10 +307,53 @@ fn fast_level_1_finds_genotypes() {
     let mut fast = Compressor::try_new_fast().expect("memory");
     let [level_1, fast] = [&mut level_1, &mut fast]
         .map(|c| compress(c, Format::Deflate, &data, &mut out).expect("room"));
+    assert_ne!(fast, level_1, "the fast parser was not used");
     assert!(
         fast < level_1 * 5 / 4,
         "{fast} bytes, and {level_1} at level 1"
     );
+}
+
+/// Variants get the ordinary level 1 from the experimental one, and reads do not, whatever came
+/// before: each output is the same from a new compressor.
+#[cfg(feature = "fast-level1")]
+#[test]
+fn fast_level_1_leaves_variants_to_level_1() {
+    let mut rng = Rng(0xBB67_AE85_84CA_A73B);
+    let mut vcf = Vec::new();
+    while vcf.len() < 65_280 {
+        let (pos, depth) = (rng.next() % 100_000_000, rng.next() % 60);
+        vcf.extend(
+            format!("chr7\t{pos}\t.\tC\tT\t50\tPASS\tDP={depth}\tGT:DP\t0/1:{depth}\n").bytes(),
+        );
+    }
+    vcf.truncate(65_280);
+    // Packed bases, then qualities.
+    let mut reads = Vec::new();
+    while reads.len() < 65_280 {
+        reads.extend((0..5000).map(|_| 16 << (rng.next() % 4) | 1 << (rng.next() % 4)));
+        reads.extend((0..10_000).map(|_| 10 + (rng.next() % 6 * (rng.next() % 6)) as u8));
+    }
+    reads.truncate(65_280);
+
+    let new_fast = || Compressor::try_new_fast().expect("memory");
+    let output = |c: &mut Compressor, data: &[u8]| {
+        let mut out = vec![0; deflate_compress_bound(data.len())];
+        let n = compress(c, Format::Deflate, data, &mut out).expect("room");
+        out.truncate(n);
+        check_decodes(Format::Deflate, &out, data, "fast level 1");
+        out
+    };
+    let mut fast = new_fast();
+    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    for data in [&vcf, &reads, &reads, &vcf, &vcf, &reads, &vcf] {
+        let out = output(&mut fast, data);
+        assert!(
+            out == output(&mut new_fast(), data),
+            "depends on earlier inputs"
+        );
+        assert_eq!(out == output(&mut level_1, data), data == &vcf);
+    }
 }
 
 /// Inputs over 65,535 bytes get the ordinary level 1 from the experimental one, whatever it
