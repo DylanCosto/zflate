@@ -5,7 +5,7 @@
 //! those decisions: whether a match starts here, how long the literal run is, how long the match
 //! is. This one splits the work into passes that hardly branch:
 //!
-//! 1. [`find`](Fast::find): for every position, a recent one with the same six bytes, and a
+//! 1. [`find`](Fast::find): for every position, a recent one with the same seven bytes, and a
 //!    bitmap of the positions that have one. Every position is looked up, but only half are
 //!    inserted ([`is_inserted`]): on Alder Lake, which writes one cache line a cycle, the
 //!    insertions were more than half of this pass. A match is then found at one of its first
@@ -41,26 +41,29 @@ use super::{
 };
 
 /// The unit of the parse, of the choice for literals alone, and of the block split.
-pub(super) const CHUNK: usize = 4096;
+pub(super) const CHUNK: usize = 2048;
 const NUM_CHUNKS: usize = SMALL_INPUT_MAX.div_ceil(CHUNK);
 /// How many chunks are parsed at the same time. More are no faster on Alder Lake.
 const LANES: usize = 4;
 /// Room past the input for loads that start in it.
 const PADDING: usize = 64;
 const PADDED: usize = SMALL_INPUT_MAX + 1 + PADDING;
-/// The hash table's index bits. With 14, the output is 0.1% to 0.4% smaller, and the search
-/// slower by enough to lose to ISA-L on one of the BAMs measured.
+/// The hash table's index bits. With 14, the output is 0.1% to 0.6% smaller, and the search
+/// slower by enough to be no faster than ISA-L on one of the BAMs measured.
 const HASH_ORDER: u32 = 13;
 const TABLE_LEN: usize = 1 << HASH_ORDER;
-/// Mixes a position's fifth and sixth byte into the hash of its first four.
-const HASH_MIX: i16 = 0x6b43;
+/// Mix a position's fifth and sixth byte, and its seventh, into the hash of its first four.
+/// Against six bytes, seven make long reads up to 0.5% smaller, and Illumina reads 0.5% to 0.7%
+/// larger. Eight are 0.7% worse than seven on Nanopore reads with binned qualities, and at most
+/// 0.2% better on others.
+const HASH_MIX: [i16; 2] = [0x6b43, 0x3c6f];
 /// The positions the search takes at a time.
 const PASS: usize = 256;
 /// The bytes a step compares before it needs a loop.
 const COMPARED: usize = 64;
 /// The literals a step takes at most.
 const RUN: usize = 16;
-/// The shortest match taken. The search looks for six bytes, but hashes can agree where bytes
+/// The shortest match taken. The search looks for seven bytes, but hashes can agree where bytes
 /// do not.
 const SHORTEST: usize = 4;
 /// What a separate block must save over joining its neighbour, in bits, if either chunk where
@@ -68,7 +71,7 @@ const SHORTEST: usize = 4;
 /// build its codes. Lower is smaller and slower.
 const SPLIT_COST: f32 = 700.0;
 /// The same between two chunks with matches. There, splits save less for the time they take.
-const MATCHED_SPLIT_COST: f32 = 3000.0;
+const MATCHED_SPLIT_COST: f32 = 2500.0;
 
 /// A literal or a match in 27 bits: the literal, or 253 more than the match's length, in 9
 /// bits; the offset's slot in 5, or [`NO_OFFSET`]; the offset's extra bits.
@@ -185,7 +188,7 @@ impl Fast {
 
     /// Copies the input, and finds each position's candidate: the latest inserted position
     /// before it with the same hash and tag, if it is in the window. That is almost always one with
-    /// the same six bytes; the parser checks.
+    /// the same seven bytes; the parser checks.
     #[inline(always)]
     fn find<const AVX2: bool>(&mut self, data: &[u8]) {
         let len = data.len();
@@ -213,8 +216,9 @@ impl Fast {
                     let pos = base + i;
                     let word: &[u8; 8] = self.input[pos..].first_chunk().expect("padded");
                     let word = u64::from_le_bytes(*word);
-                    // A signed product, as the vector instruction makes.
-                    let mix = i32::from((word >> 32) as i16) * i32::from(HASH_MIX);
+                    // Signed products, as the vector instruction makes.
+                    let mix = i32::from((word >> 32) as i16) * i32::from(HASH_MIX[0])
+                        + i32::from((word >> 48) as u8) * i32::from(HASH_MIX[1]);
                     let key = (word as u32 ^ mix as u32).wrapping_mul(HASH_MULTIPLIER);
                     let entry = &mut self.table[(key >> (32 - HASH_ORDER)) as usize];
                     let new = key >> (16 - HASH_ORDER) << 16 | pos as u32;
@@ -318,7 +322,7 @@ fn better_literal<const AVX2: bool>(
     // Half of the positions are in the hash table, so along a match about half have the match's
     // offset, mostly two apart. In every fourth 64 bytes, count the positions with the same
     // offset as the second after them, and those of them that follow another: the second count
-    // is of matches of 10 bytes or so and longer, by their lengths.
+    // is of matches of 11 bytes or so and longer, by their lengths.
     let (mut repeats, mut long) = (0, 0);
     for (i, hits) in hits.as_chunks::<8>().0.iter().enumerate().step_by(4) {
         let offsets = offsets[64 * i..].first_chunk().expect("64 more");
@@ -326,24 +330,23 @@ fn better_literal<const AVX2: bool>(
         repeats += same.count_ones();
         long += (same & same << 2).count_ones();
     }
-    if repeats <= 7 {
+    if repeats <= 4 {
         return true;
     }
-    if repeats > 50 && long > 85 {
+    if repeats > 25 && long > 42 {
         return false;
     }
-    // Count the pairs of equal bytes in a sample of 256, of 32,640 pairs.
+    // Count the pairs of equal bytes in a sample of 128, of 8,128 pairs.
     let mut counts = [0u8; 256];
     let mut pairs = 0;
     for piece in input.as_chunks::<256>().0 {
         for &byte in &piece[..16] {
             let count = &mut counts[usize::from(byte)];
             pairs += u32::from(*count);
-            // At most 255 counts before the last, which is not counted again.
-            *count = count.wrapping_add(1);
+            *count += 1;
         }
     }
-    pairs >= if repeats <= 50 { 4896 } else { 6528 }
+    pairs >= if repeats <= 25 { 1450 } else { 1950 }
 }
 
 /// A bit for each of 64 positions, set if the second one after it has the same offset.
@@ -750,15 +753,17 @@ mod x86 {
         const AHEAD: usize = 64;
         const _: () = assert!(PADDED >= (super::SMALL_INPUT_MAX + 1) + AHEAD);
 
-        // The first four bytes at each of eight positions, and the two after them.
+        // The first four bytes at each of eight positions, and the three after them.
         let first = _mm256_setr_epi8(
             0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6, 4, 5, 6, 7, 5, 6, 7, 8, 6, 7, 8, 9, 7,
             8, 9, 10,
         );
         let next = _mm256_setr_epi8(
-            4, 5, -1, -1, 5, 6, -1, -1, 6, 7, -1, -1, 7, 8, -1, -1, 8, 9, -1, -1, 9, 10, -1, -1,
-            10, 11, -1, -1, 11, 12, -1, -1,
+            4, 5, 6, -1, 5, 6, 7, -1, 6, 7, 8, -1, 7, 8, 9, -1, 8, 9, 10, -1, 9, 10, 11, -1, 10,
+            11, 12, -1, 11, 12, 13, -1,
         );
+        let [mix_low, mix_high] = HASH_MIX.map(|n| i32::from(n as u16));
+        let hash_mix = _mm256_set1_epi32(mix_low | mix_high << 16);
         let mut positions = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let mut index = Aligned([[0u32; 8]; PASS / 8]);
         let mut new = Aligned([[0u32; 8]; PASS / 8]);
@@ -783,7 +788,7 @@ mod x86 {
                 let bytes = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
                 let bytes = _mm256_broadcastsi128_si256(bytes);
                 let mix = _mm256_shuffle_epi8(bytes, next);
-                let mix = _mm256_madd_epi16(mix, _mm256_set1_epi32(i32::from(HASH_MIX)));
+                let mix = _mm256_madd_epi16(mix, hash_mix);
                 let word = _mm256_xor_si256(_mm256_shuffle_epi8(bytes, first), mix);
                 let key = _mm256_mullo_epi32(word, _mm256_set1_epi32(HASH_MULTIPLIER as i32));
                 store(index, _mm256_srli_epi32::<{ 32 - HASH_ORDER as i32 }>(key));

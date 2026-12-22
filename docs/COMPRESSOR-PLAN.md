@@ -291,66 +291,89 @@ Pro it is still faster: level 1 went from 96–98% of libdeflate to 107% (HiFi B
 
 ### An experimental level 1 for BAM (`fast-level1`)
 
-ISA-L 2.32.1's level 1 is 1.9–2.1 times as fast as zflate's on BAM, with output 1.4–9% larger.
-The feature `fast-level1` adds `Compressor::try_new_fast`, a greedy level 1 for inputs up to
-65,535 bytes that is faster than ISA-L's on every BAM measured, with smaller output. The
-ordinary level 1 is as it was, and compresses longer inputs for this one too.
+ISA-L 2.32.1's level 1 is 1.9–2.1 times as fast as zflate's on BAM, with output 1–9% larger. The
+feature `fast-level1` adds `Compressor::try_new_fast`, a greedy level 1 for inputs up to 65,535
+bytes. It is tuned for long reads, on which it is faster than ISA-L's on every BAM measured, with
+smaller output; where a setting traded one kind of data for another, long reads decided. The
+ordinary level 1 gives the same bytes as before, and compresses longer inputs for this one too.
 
-**Results.** i5-12600K, one pinned P-core, each BGZF block compressed on its own, the first 8 MB
-of each file. Each number is the median of 20 processes for BAM and 10 for the rest, half of
-them on each of two cores; a process takes the best of 5 rounds, with the three compressors in a
-mixed order. The range is over the processes. libdeflate decoded every output, and the bytes
-were compared. The limits in the code were fitted to the first three files, but the held-out
-ones were looked at during the work, and `pb.safe`, the closest race, decided how much speed was
-left to trade for size. The desktop and a process monitor were running.
+**The comparison with ISA-L is for AVX2 only.** The i5-12600K has no AVX-512, which ISA-L has code
+for and zflate has not, so on a Xeon such as Sapphire Rapids ISA-L may be ahead.
+[`benches/isal`](../benches/isal/README.md) repeats the comparison on another machine.
 
-| File | Level 1, MiB/s | ISA-L 1 | Fast | Fast / ISA-L (range) | Size | Fast / level 1 | Size |
+**Results.** i5-12600K, one pinned P-core, each BGZF block compressed on its own, 8 MB from the
+middle of each file. Each number is the median of 20 processes, or 40 for the ONT files and
+`pb.safe`, each taking the best of 5 rounds; the range is over the processes. libdeflate decoded
+every output, and the bytes were compared. No file is truly held out: the chr22 HiFi, chr20 ONT,
+`pb.safe` and WhatsHap ONT files decided most settings, `ont.safe` the width of the hash, and the
+others were in one or two of the comparisons. ISA-L's speeds are worked out from the ratios where
+there were 20 processes. The desktop and a process monitor were running.
+
+| Long reads | Level 1, MiB/s | ISA-L 1 | Fast | Fast / ISA-L (range) | Size | Fast / level 1 | Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Illumina, chr20 | 385 | 773 | 958 | 1.23× (1.17–1.26) | −0.1% | 2.50× | +7.9% |
-| HiFi, chr22 | 281 | 553 | 704 | 1.27× (1.25–1.30) | −12.2% | 2.52× | −9.9% |
-| ONT, chr20 | 260 | 511 | 658 | 1.29× (1.21–1.32) | −7.7% | 2.55× | −6.5% |
-| *Held out:* Illumina (WhatsHap) | 440 | 865 | 1006 | 1.16× (1.09–1.20) | −1.1% | 2.29× | +7.9% |
-| PacBio (`pb.safe`) | 359 | 752 | 798 | 1.06× (0.99–1.08) | −9.8% | 2.22× | −6.6% |
-| HiFi, Revio HG002 | 313 | 618 | 754 | 1.22× (1.08–1.23) | −11.9% | 2.40× | −9.7% |
-| ONT (WhatsHap) | 249 | 490 | 634 | 1.29× (1.26–1.38) | −8.1% | 2.54× | −6.7% |
-| ONT with methylation, HG002 | 236 | 456 | 639 | 1.40× (1.29–1.44) | −6.3% | 2.70× | −4.5% |
-| ONT, chrX and chrY | 238 | 469 | 639 | 1.35× (1.26–1.39) | −8.6% | 2.68× | −7.1% |
+| HiFi, chr22 | 282 | 559 | 727 | 1.30× (1.27–1.34) | −13.7% | 2.6× | −11.4% |
+| HiFi, Revio HG002 | 315 | 625 | 775 | 1.24× (1.21–1.26) | −13.4% | 2.5× | −11.2% |
+| PacBio, binned qualities (`pb.safe`) | 364 | 762 | 813 | 1.07× (1.04–1.10) | −11.2% | 2.2× | −7.9% |
+| … at 20% of the file, many `SA` tags | 344 | 668 | 749 | 1.12× (1.09–1.14) | −5.1% | 2.2× | 0.0% |
+| ONT, chr20 | 263 | 517 | 689 | 1.33× (1.28–1.38) | −8.9% | 2.6× | −7.7% |
+| ONT (WhatsHap) | 253 | 493 | 654 | 1.33× (1.27–1.37) | −9.2% | 2.6× | −7.9% |
+| ONT with methylation, HG002 | 240 | 459 | 674 | 1.47× (1.43–1.53) | −8.0% | 2.8× | −6.2% |
+| ONT, chrX and chrY | 242 | 480 | 649 | 1.35× (1.33–1.39) | −9.4% | 2.7× | −8.0% |
+| ONT, binned qualities (`ont.safe`) | 470 | 912 | 967 | 1.06× (1.03–1.10) | −1.0% | 2.1× | **+5.9%** |
 
-One of `pb.safe`'s 20 processes was slower than ISA-L. In 40 more, run one at a time, none was
-(median 1.06, range 1.02–1.11), so it was probably disturbed.
+Nanopore reads with binned qualities (here eight values) are the exception on size: they compress
+to a sixth, mostly by short matches, of which a table with half of the positions misses many.
+With all positions in the table that file came out 3% smaller, but no faster than from ISA-L.
 
-| File | Level 1, MiB/s | ISA-L 1 | Fast | Fast / ISA-L (range) | Size | Fast / level 1 | Size |
+Against the levels in ordinary use (4 MB of each file, 3 processes):
+
+| | Level 3 | Level 5 | Level 6 |
+|---|---:|---:|---:|
+| HiFi, chr22 | 4.0×, −3.2% | 4.6×, −2.6% | 6.4×, −2.1% |
+| ONT, chr20 | 4.2×, +0.3% | 4.6×, +1.0% | 6.1×, +1.6% |
+| PacBio, binned (`pb.safe`) | 3.4×, −0.4% | 3.7×, +0.4% | 5.4×, +0.7% |
+| ONT, binned (`ont.safe`) | 3.0×, +13.6% | 3.6×, +15.8% | 5.0×, +18.4% |
+
+Other data, which nothing was tuned for (10 processes):
+
+| File | Level 1, MiB/s | ISA-L 1 | Fast | Fast / ISA-L | Size | Fast / level 1 | Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `giab.bcf` | 698 | 1495 | 1177 | 0.79× (0.77–0.80) | +9.1% | 1.69× | +10.1% |
-| `kg.bcf` | 1088 | 1838 | 1278 | 0.70× (0.68–0.70) | −5.5% | 1.18× | +5.0% |
-| `kg.vcf.gz` | 1296 | 2449 | 1419 | 0.58× (0.57–0.58) | +2.3% | 1.09× | +14.2% |
-| `single.vcf.gz` | 683 | 1870 | 1208 | 0.65× (0.62–0.66) | +10.8% | 1.76× | +3.5% |
-| FASTA (GRCh38) | 286 | 537 | 799 | 1.49× (1.45–1.57) | −13.6% | 2.78× | −11.8% |
-| FASTQ, Illumina | 454 | 976 | 1057 | 1.08× (1.02–1.10) | −8.8% | 2.32× | +2.3% |
-| FASTQ, HiFi | 318 | 599 | 762 | 1.27× (1.26–1.29) | −12.7% | 2.41× | −9.5% |
-| SAM text, Illumina | 408 | 898 | 1031 | 1.14× (1.12–1.18) | −7.0% | 2.51× | +2.1% |
-| SAM text, HiFi | 314 | 599 | 767 | 1.29× (1.24–1.33) | −12.3% | 2.45× | −9.2% |
+| Illumina BAM, chr20 | 391 | 782 | 953 | 1.22× | +0.7% | 2.4× | +8.8% |
+| Illumina BAM (WhatsHap) | 445 | 873 | 1010 | 1.16× | −0.5% | 2.3× | +8.5% |
+| `giab.bcf` | 693 | 1493 | 1151 | 0.77× | +7.6% | 1.7× | +8.7% |
+| `kg.bcf` | 1107 | 1824 | 1242 | 0.68× | −4.9% | 1.1× | +5.7% |
+| `kg.vcf.gz` | 1325 | 2466 | 1339 | 0.54× | +1.8% | 1.0× | +13.8% |
+| `single.vcf.gz` | 685 | 1868 | 1179 | 0.63× | +4.2% | 1.7× | −2.7% |
+| FASTA (GRCh38) | 293 | 546 | 825 | 1.51× | −14.2% | 2.8× | −12.4% |
+| FASTQ, HiFi | 318 | 611 | 752 | 1.23× | −15.2% | 2.4× | −12.0% |
+| SAM text, HiFi | 312 | 601 | 744 | 1.24× | −14.7% | 2.4× | −11.7% |
+| FASTQ, Illumina | 467 | 998 | 1044 | 1.05× | −9.9% | 2.2× | +1.0% |
+| SAM text, Illumina | 419 | 917 | 1012 | 1.10× | −7.7% | 2.4× | +1.4% |
 
-Without AVX2 (`force-portable`, x86-64) it is slower than level 1 on short reads and variants:
-0.89–0.94 times its speed on the Illumina BAMs and FASTQ, 1.00–1.37 times on long-read BAMs,
-1.48 on FASTA, 0.70 on `giab.bcf` and 0.41 on `kg.vcf.gz`. A compressor takes 1.58 MB, against
-1.06 for level 1.
+Without AVX2 (the portable code, on the same x86-64 CPU) it is 0.75–1.18 times as fast as level 1
+on long-read BAMs, 0.79–0.87 on Illumina's and 0.35–0.62 on variants. A compressor takes about
+1.6 MB, against 1.06 for level 1.
 
-**Should it be the default?** No, neither level 1 for everyone nor chosen automatically:
+**Should it be the default?**
 
-- Its output is not always smaller. Against level 1 it is 8% larger on Illumina BAM and 4–14% on
-  BCF and VCF. It buys 2.3–2.5 times the speed with that on short reads, but only 1.1–1.8 times
-  on variants. That is a user's choice.
+*In a pipeline that writes long-read BAM:* yes, as that pipeline's own choice, on CPUs with AVX2.
+Raw HiFi and ONT come out 6–11% smaller than at level 1 at 2.5–2.8 times the speed, and within 2%
+of level 6's size at about 6 times its speed. Two conditions: if the qualities are binned, ONT output is 6% larger than
+level 1's and 18% larger than level 6's, so choose by whether size or speed matters; and on
+another CPU, measure first, since only Alder Lake has been. Without AVX2, keep an ordinary level.
+
+*In the crate, as level 1 for everyone, or chosen automatically:* no.
+
+- Against level 1 its output is 9% larger on Illumina BAM, 6% on binned ONT and up to 14% on BCF
+  and VCF. On variants it buys little speed with that.
 - It has been measured on one microarchitecture. AMD's gathers and store forwarding differ, and
-  aarch64 gets the portable code, which nothing here says is faster than level 1 there.
+  aarch64 gets the portable code, which on x86-64 is often slower than level 1.
 - Choosing by CPU would make the same call give different bytes on different machines, and
   choosing by content needs a detector that is itself a risk: the first version of this parser
   that beat ISA-L doubled one VCF's size (below).
 - Only inputs up to 65,535 bytes are covered.
 
-It suits BGZF writers that know they write BAM, or FASTA, FASTQ or SAM text, and want speed. For
-long reads and FASTA it is better than level 1 in both ways, so those could use it by default
-once AMD, a Xeon and an Arm CPU have been measured.
+So it stays a constructor of its own, which the writer that knows its data can call.
 
 **What made it faster than ISA-L.** The first version was 1.4–1.6 times as fast as level 1. Each
 of these was measured on its own, on the tuning files and later `pb.safe`. Times are in cycles a
@@ -360,12 +383,21 @@ byte:
 |---|---|---|
 | Insert half of the positions in the hash table | −0.45 cycles | larger; the next one pays for it |
 | Hash six bytes, not four | the same | −1.5% Illumina, −4.3% HiFi, −2.3% ONT |
-| Code 4 KiB chunks as literals alone where that is likely smaller | faster: a quarter to half of long reads' chunks skip the parse | −2% to −6% on long reads |
+| Code chunks (4 KiB then) as literals alone where that is likely smaller | faster: a quarter to half of long reads' chunks skip the parse | −2% to −6% on long reads |
 | Codeword lengths from logarithms, not a Huffman tree | 10,000 → 4,900 cycles a block | under +0.1% |
 | Look up tokens in batches of 128, then write their bits | +4–5% on `pb.safe` | none |
 | Compare 64 bytes a step, not 32; take 16 literals, not 8 | −0.3; −0.1 to −0.3 cycles | none |
 | Count lengths by range; write tokens without copying them | small | none |
 | Tables that start with a cache line | +0.5–3% | none |
+
+Then, for long reads (measured on `long.bam`, `pb.safe` and two ONT files, at the split costs
+of the time):
+
+| Change | Speed | Size |
+|---|---|---|
+| Chunks of 2 KiB, not 4, with cheaper splits between them | −2% to −3% | −0.8% to −1.9% |
+| Hash seven bytes, not six | 0 to +3% | −0.1% to −0.5%; Illumina +0.5% to +0.7% |
+| Build the codes and their run lengths with fewer branches | +1% to +4% | under +0.1% |
 
 The batches are for the gathers: a store's address depends on the lengths of all tokens before
 it, and a gather appears to wait for the addresses of earlier stores, so that eight tokens took
@@ -380,8 +412,10 @@ What did not help: a branch-free exact Huffman builder; joining four tokens befo
 finding candidates with gathers; skipping the search inside long matches, or searching on
 demand; extending matches backwards; inserting one position in four (−0.17 cycles, +8%
 Illumina); splitting by L1 distance; counting a sample of the literals (−0.15 to −0.35 cycles,
-+0.6–1.4%); software prefetching. A table of 2^14 entries is 0.2–0.4% smaller, but lost to ISA-L
-on `pb.safe`; with 2^12 the output is up to 1% larger for 0–3% speed.
++0.6–1.4%); software prefetching. A table of 2^14 entries is 0.1–0.6% smaller, but level
+with ISA-L on `pb.safe`; with 2^12 the output is up to 1.6% larger for 0–3% speed. For long reads
+again: one position in four is 31% larger on `pb.safe`; a larger sample of the literals costs 4%
+and saves nothing; other limits for all-literal chunks trade HiFi for ONT.
 
 **What ISA-L's ideas give, one at a time**, in level 1's own structure (tuning files: Illumina,
 HiFi, ONT):
@@ -417,8 +451,9 @@ without a match; an empty `asm!` hides the value from it.
 **Block splitting** is where much of the size comes from. A HiFi read is its bases and then its
 qualities, which share no code well: levels 3 to 5 make 4–5 blocks of 64 KiB, level 1 makes one
 or two. Here neighbouring chunks are separate blocks if that saves 700 bits (`SPLIT_COST`) where
-either is all literals, and 3,000 (`MATCHED_SPLIT_COST`) where both have matches. At 2,000 for
-the second, HiFi output is another 0.7% or so smaller, but `pb.safe` only 3% ahead of ISA-L.
+either is all literals, and 2,500 (`MATCHED_SPLIT_COST`) where both have matches. At 2,000 for
+the second, PacBio output is another 0.2–0.4% smaller, but single runs on `pb.safe` were slower
+than ISA-L; at 500 and 1,000, it is 2% smaller, and `pb.safe` no faster than ISA-L.
 
-**Not done:** variant files; other CPUs; NEON; a lazy parse, which the first version had
+**Not done:** variant files; other CPUs; AVX-512; NEON; a lazy parse, which the first version had
 (0.4–1.7% smaller, 11–17% slower).

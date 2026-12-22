@@ -113,7 +113,7 @@ struct Precode {
     lens: [u8; NUM_PRECODE_SYMS],
     codewords: [u32; NUM_PRECODE_SYMS],
     /// Each a precode symbol, with its extra bits' value above bit 5.
-    items: [u32; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS],
+    items: [u32; MAX_ITEMS],
     num_items: usize,
     num_litlen_syms: usize,
     num_offset_syms: usize,
@@ -223,7 +223,7 @@ impl BlockCoder {
                 freqs: [0; NUM_PRECODE_SYMS],
                 lens: [0; NUM_PRECODE_SYMS],
                 codewords: [0; NUM_PRECODE_SYMS],
-                items: [0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS],
+                items: [0; MAX_ITEMS],
                 num_items: 0,
                 num_litlen_syms: 0,
                 num_offset_syms: 0,
@@ -411,15 +411,15 @@ impl BlockCoder {
             dynamic += freq * (u32::from(extra) + u32::from(len));
         }
         // Literals and the end-of-block symbol, which has no extra bits.
-        for sym in 0..=END_OF_BLOCK {
-            let freq = if sym == END_OF_BLOCK {
-                1
-            } else {
-                freqs.litlen[sym]
-            };
-            dynamic += freq * u32::from(codes.litlen_lens[sym]);
-            fixed_cost += freq * u32::from(fixed.litlen_lens[sym]);
+        let literals = freqs.litlen[..END_OF_BLOCK].iter();
+        for (&freq, &len) in literals.clone().zip(&codes.litlen_lens) {
+            dynamic += freq * u32::from(len);
         }
+        for (&freq, &len) in literals.zip(&fixed.litlen_lens) {
+            fixed_cost += freq * u32::from(len);
+        }
+        dynamic += u32::from(codes.litlen_lens[END_OF_BLOCK]);
+        fixed_cost += u32::from(fixed.litlen_lens[END_OF_BLOCK]);
         for (slot, &extra) in LENGTH_EXTRA_BITS.iter().enumerate() {
             let sym = FIRST_LEN_SYM + slot;
             let extra = u32::from(extra);
@@ -480,26 +480,32 @@ impl BlockCoder {
     /// code lengths in the precode.
     fn write_dynamic_header(&self, w: &mut BitWriter<'_>, is_final: bool) {
         let pre = &self.precode;
-        w.add(u32::from(is_final), 1);
-        w.add(2, 2);
-        w.add(pre.num_litlen_syms as u32 - 257, 5);
-        w.add(pre.num_offset_syms as u32 - 1, 5);
-        w.add(pre.num_explicit_lens as u32 - 4, 4);
+        // A local writer stays in registers.
+        let mut local = std::mem::replace(w, BitWriter::new(&mut []));
+        local.add(u32::from(is_final), 1);
+        local.add(2, 2);
+        local.add(pre.num_litlen_syms as u32 - 257, 5);
+        local.add(pre.num_offset_syms as u32 - 1, 5);
+        local.add(pre.num_explicit_lens as u32 - 4, 4);
         // With the 7 bits that may be pending, 18 lengths more fit in the buffer: write the
         // first now, and the rest after a flush.
         let precode_len = |i: usize| u32::from(pre.lens[usize::from(PRECODE_LENS_PERMUTATION[i])]);
-        w.add(precode_len(0), 3);
-        w.flush();
+        local.add(precode_len(0), 3);
+        local.flush();
         for i in 1..pre.num_explicit_lens {
-            w.add(precode_len(i), 3);
+            local.add(precode_len(i), 3);
         }
-        w.flush();
-        for &item in &pre.items[..pre.num_items] {
-            let sym = (item & 0x1f) as usize;
-            w.add(pre.codewords[sym], u32::from(pre.lens[sym]));
-            w.add(item >> 5, u32::from(PRECODE_EXTRA_BITS[sym]));
-            w.flush();
+        local.flush();
+        // Four items of at most 14 bits fit with the 7 pending bits.
+        for items in pre.items[..pre.num_items].chunks(4) {
+            for &item in items {
+                let sym = (item & 0x1f) as usize;
+                local.add(pre.codewords[sym], u32::from(pre.lens[sym]));
+                local.add(item >> 5, u32::from(PRECODE_EXTRA_BITS[sym]));
+            }
+            local.flush();
         }
+        *w = local;
     }
 }
 
@@ -514,48 +520,130 @@ fn quick_precode(max_len: u32, freqs: &[u32], lens: &mut [u8], codewords: &mut [
     codewords.copy_from_slice(&padded.2[..codewords.len()]);
 }
 
+/// The most items [`precode_items`] makes, and room for it to write past them.
+const MAX_ITEMS: usize = NUM_LITLEN_SYMS + NUM_OFFSET_SYMS + 2;
+
 /// Run-length codes `lens` with the precode's symbols: 16 repeats the previous length 3 to
 /// 6 times, 17 gives 3 to 10 zeros and 18 gives 11 to 138. Fills `freqs` and `items`, and
 /// returns the number of items.
-fn precode_items(lens: &[u8], freqs: &mut [u32; NUM_PRECODE_SYMS], items: &mut [u32]) -> usize {
-    freqs.fill(0);
-    let mut n = 0;
-    let mut push = |item: u32, freqs: &mut [u32; NUM_PRECODE_SYMS]| {
-        freqs[(item & 0x1f) as usize] += 1;
-        items[n] = item;
-        n += 1;
+fn precode_items(
+    lens: &[u8],
+    freqs: &mut [u32; NUM_PRECODE_SYMS],
+    items: &mut [u32; MAX_ITEMS],
+) -> usize {
+    /// What all but the longest runs become: up to three items, whichever the count, so that
+    /// the runs' lengths, which hardly repeat, are not branched on.
+    #[derive(Clone, Copy)]
+    struct Run {
+        /// The first two items; the first gets the run's length added.
+        items: [u16; 2],
+        /// Whether to add the length to the second too, as a mask. The third is the length.
+        second: u16,
+        count: u16,
+    }
+    /// The longest run of zeros, and of another length, in `RUNS`.
+    const MAX_ZEROS: usize = 138;
+    const MAX_OTHERS: usize = 7;
+    /// By count, the runs of zeros, then those of another length.
+    const RUNS: [Run; MAX_ZEROS + 1 + MAX_OTHERS + 1] = {
+        let mut runs = [Run {
+            items: [0, 0],
+            second: u16::MAX,
+            count: 0,
+        }; MAX_ZEROS + 1 + MAX_OTHERS + 1];
+        let mut n = 0;
+        while n <= MAX_ZEROS {
+            let (item, count) = match n {
+                0..=2 => (0, n as u16),
+                3..=10 => (17 | (n as u16 - 3) << 5, 1),
+                _ => (18 | (n as u16 - 11) << 5, 1),
+            };
+            runs[n].items[0] = item;
+            runs[n].count = count;
+            n += 1;
+        }
+        let mut n = 0;
+        while n <= MAX_OTHERS {
+            let run = &mut runs[MAX_ZEROS + 1 + n];
+            run.count = n as u16;
+            if n >= 4 {
+                run.items[1] = 16 | (n as u16 - 4) << 5;
+                run.second = 0;
+                run.count = 2;
+            }
+            n += 1;
+        }
+        runs
     };
-    let mut start = 0;
-    while start < lens.len() {
-        let len = lens[start];
-        let mut end = start + 1;
-        while end < lens.len() && lens[end] == len {
-            end += 1;
+
+    // A set bit for each position that differs from the one before it: the runs' starts and,
+    // with a length that does not occur around them, the end.
+    let mut padded = [u8::MAX; 1 + 6 * 64];
+    padded[1..=lens.len()].copy_from_slice(lens);
+    let mut starts = [0u8; 6 * 64];
+    for ((start, a), b) in starts.iter_mut().zip(&padded).zip(&padded[1..]) {
+        *start = u8::from(a != b);
+    }
+    let (mut n, mut start) = (0, 0);
+    for (i, starts) in starts.as_chunks::<64>().0.iter().enumerate() {
+        let mut bits = 0;
+        for (i, eight) in starts.as_chunks::<8>().0.iter().enumerate() {
+            // Moves each byte's bit to its place in the top byte.
+            let eight = u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            bits |= eight << (8 * i);
         }
-        if len == 0 {
-            while end - start >= 11 {
-                let extra = (end - start - 11).min(0x7f);
-                push(18 | (extra as u32) << 5, freqs);
-                start += 11 + extra;
+        while bits != 0 {
+            let end = 64 * i + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let len = u32::from(padded[1 + start]);
+            let mut count = end - start;
+            start = end;
+            let is_other = usize::from(len != 0);
+            let (runs, max) = (
+                [0, MAX_ZEROS + 1][is_other],
+                [MAX_ZEROS, MAX_OTHERS][is_other],
+            );
+            if count > max {
+                crate::cold_path();
+                if len == 0 {
+                    while count > MAX_ZEROS {
+                        items[n] = 18 | (138 - 11) << 5;
+                        n += 1;
+                        count -= 138;
+                    }
+                } else {
+                    // The length, then repeats of it, but for the last few.
+                    items[n] = len;
+                    n += 1;
+                    count -= 1;
+                    while count >= 3 {
+                        let repeats = count.min(6);
+                        items[n] = 16 | (repeats as u32 - 3) << 5;
+                        n += 1;
+                        count -= repeats;
+                    }
+                }
             }
-            if end - start >= 3 {
-                let extra = (end - start - 3).min(0x7);
-                push(17 | (extra as u32) << 5, freqs);
-                start += 3 + extra;
-            }
-        } else if end - start >= 4 {
-            push(u32::from(len), freqs);
-            start += 1;
-            while end - start >= 3 {
-                let extra = (end - start - 3).min(0x3);
-                push(16 | (extra as u32) << 5, freqs);
-                start += 3 + extra;
-            }
+            let run = RUNS[runs + count];
+            let to: &mut [u32; 3] = items[n..].first_chunk_mut().expect("room for three");
+            to[0] = u32::from(run.items[0]) | len;
+            to[1] = u32::from(run.items[1]) | len & u32::from(run.second);
+            to[2] = len;
+            n += usize::from(run.count);
         }
-        for _ in start..end {
-            push(u32::from(len), freqs);
-        }
-        start = end;
+    }
+    // Two tables, so that a repeated symbol does not wait for its own last count.
+    let mut counts = [[0u32; 32]; 2];
+    let (pairs, last) = items[..n].as_chunks::<2>();
+    for &[a, b] in pairs {
+        counts[0][(a & 0x1f) as usize] += 1;
+        counts[1][(b & 0x1f) as usize] += 1;
+    }
+    if let [last] = last {
+        counts[0][(last & 0x1f) as usize] += 1;
+    }
+    for (sym, freq) in freqs.iter_mut().enumerate() {
+        *freq = counts[0][sym] + counts[1][sym];
     }
     n
 }
@@ -659,12 +747,8 @@ mod tokens {
 
     impl Tables {
         #[inline(always)]
-        fn new(codes: &Codes) -> Self {
-            let mut tables = Tables {
-                syms: [0; TOKEN_SYMS],
-                slots: [0; 32],
-            };
-            let (literals, lengths) = tables.syms.split_at_mut(NUM_LITERALS);
+        fn fill(&mut self, codes: &Codes) {
+            let (literals, lengths) = self.syms.split_at_mut(NUM_LITERALS);
             let codewords = codes.litlen_codewords.iter().zip(&codes.litlen_lens);
             for (entry, (&codeword, &len)) in literals.iter_mut().zip(codewords) {
                 *entry = packed(codeword, u32::from(len));
@@ -682,12 +766,11 @@ mod tokens {
                     *slot = entry | (i as u32) << len;
                 }
             }
-            for (slot, entry) in tables.slots[..NO_OFFSET as usize].iter_mut().enumerate() {
+            for (slot, entry) in self.slots[..NO_OFFSET as usize].iter_mut().enumerate() {
                 let len = u32::from(codes.offset_lens[slot]);
                 let with_extra = len + u32::from(OFFSET_EXTRA_BITS[slot]);
                 *entry = codes.offset_codewords[slot] | len << 16 | with_extra << 24;
             }
-            tables
         }
     }
 
@@ -716,14 +799,22 @@ mod tokens {
         data: &[u8],
         chunks: &[Chunk],
     ) {
-        let tables = Tables::new(codes);
-        let literals = tables.syms.first_chunk().expect("the literals come first");
+        // Only what some chunk needs: blocks are often all literals or all tokens.
+        let mut tables = Tables {
+            syms: [0; TOKEN_SYMS],
+            slots: [0; 32],
+        };
+        if chunks.iter().any(|chunk| chunk.tokens().is_some()) {
+            tables.fill(codes);
+        }
         // Codewords at the top of a word, and their lengths at its bottom.
-        let literals: &[u32; NUM_LITERALS] = literals;
-        let at_top = literals.map(|entry| {
-            let (codeword, len) = unpacked(entry);
-            u64::from(codeword).rotate_right(len) | u64::from(len)
-        });
+        let mut at_top = [0; NUM_LITERALS];
+        if chunks.iter().any(|chunk| chunk.tokens().is_none()) {
+            let codewords = codes.litlen_codewords.iter().zip(&codes.litlen_lens);
+            for (entry, (&codeword, &len)) in at_top.iter_mut().zip(codewords) {
+                *entry = u64::from(codeword).rotate_right(u32::from(len)) | u64::from(len);
+            }
+        }
         for (chunk, data) in chunks.iter().zip(data.chunks(CHUNK)) {
             match chunk.tokens() {
                 None => write_literals(w, &at_top, data),
@@ -915,7 +1006,7 @@ mod tests {
     #[test]
     fn precode_runs() {
         let mut freqs = [0; NUM_PRECODE_SYMS];
-        let mut items = [0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS];
+        let mut items = [0; MAX_ITEMS];
         // 5 eights: one literal, then 16 repeating it 4 times.
         let n = precode_items(&[8; 5], &mut freqs, &mut items);
         assert_eq!(items[..n], [8, 16 | 1 << 5]);
@@ -931,5 +1022,42 @@ mod tests {
         let n = precode_items(&[0; 10], &mut freqs, &mut items);
         assert_eq!(items[..n], [17 | 7 << 5]);
         assert_eq!(freqs[17], 1);
+    }
+
+    /// The items of every run alone and between others say its length, as shortly as they can.
+    #[test]
+    fn precode_items_say_the_lengths() {
+        let mut freqs = [0; NUM_PRECODE_SYMS];
+        let mut items = [0; MAX_ITEMS];
+        for (len, around) in [(0, 5), (7, 0), (7, 5)] {
+            for count in 0..=318 {
+                let mut lens = vec![around];
+                lens.extend([len].repeat(count));
+                lens.push(around);
+                let n = precode_items(&lens, &mut freqs, &mut items);
+                let mut said = Vec::new();
+                let mut counts = [0; NUM_PRECODE_SYMS];
+                for &item in &items[..n] {
+                    let extra = (item >> 5) as usize;
+                    counts[(item & 0x1f) as usize] += 1;
+                    match item & 0x1f {
+                        16 => said.extend([*said.last().expect("a length")].repeat(3 + extra)),
+                        17 => said.extend([0].repeat(3 + extra)),
+                        18 => said.extend([0].repeat(11 + extra)),
+                        len => said.push(len as u8),
+                    }
+                }
+                assert_eq!(said, lens);
+                assert_eq!(freqs, counts);
+                let shortest = match (len, count) {
+                    (0, _) => count / 138 + [count % 138, 1][usize::from(count % 138 > 2)],
+                    (_, 0) => 0,
+                    _ => {
+                        1 + (count - 1) / 6 + [(count - 1) % 6, 1][usize::from((count - 1) % 6 > 2)]
+                    }
+                };
+                assert_eq!(n, 2 + shortest, "{count} of {len}");
+            }
+        }
     }
 }
