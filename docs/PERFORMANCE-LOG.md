@@ -57,8 +57,9 @@ possible on long-read BAMs (ONT, PacBio HiFi).
 - **Apple silicon** (§5.13, M4 Pro): one block at a time 115–121% on long-read BAMs;
   `deflate_decompress_batch`, two blocks at once, 142–150% with the CRC check. On Arm
   the CRC32 is 7–17% ahead of libdeflate from 2 KiB up.
-- **An experimental branch-free decoder** (§5.18, i5-12600K) is 5–25% faster than this one on
-  BAM files. It is x86-64 only and off unless the `branchless` feature is on.
+- **An experimental branch-free decoder** (§5.18) is 5–25% faster than this one on BAM files
+  on an i5-12600K, and 7–40% faster on BAM, BCF and VCF files on a Xeon Gold 5418Y. It is
+  x86-64 only and off unless the `branchless` feature is on.
 - **Since done**: the compressor, all 13 levels (`COMPRESSOR-PLAN.md`), and pasta's switch
   from libdeflate to zflate for decompression, compression and CRC32, with the batch
   decoder in its multithreaded BGZF reader on Arm.
@@ -1059,6 +1060,25 @@ Every block's CRC32 was checked in a pass before the timed ones.
 The VCF and BCF files go to the ordinary decoder, so their range is noise: some runs shared
 their core with other programs. The lowest runs of the HG003 file are of that kind too.
 
+**On a server CPU** (2026-12-22, `ac98d67`). Xeon Gold 5418Y (Sapphire Rapids), virtual
+machine, Rust 1.99.1, with the method above but fifteen rounds to a run. Three runs at a time,
+each pinned to its own core, while other programs used the machine.
+
+| File | Ratio | Against the ordinary decoder | Range of the runs | Against libdeflate |
+|---|---:|---:|---:|---:|
+| ONT BAM, HG001, at 20% of the file | 2.2 | 127.3% | 127–130% | 158% |
+| ONT BAM, HG001, at 50% of the file | 2.2 | 125.0% | 125–127% | 154% |
+| ONT BAM, HG001, at 80% of the file | 2.2 | 127.6% | 127–130% | 159% |
+| TRGT spanning reads BAM, HG002 | 6.4 | 114.1% | 113–118% | 127% |
+| MHC BAM, HG002 | 3.7 | 107.0% | 106–109% | 132% |
+| Sawfish contig alignment BAM, HG002 | 5.8 | 139.8% | 139–142% | 182% |
+| BCF, HG002 | 5.7 | 115.7% | 114–118% | 116% |
+| Small variants VCF, HG002 | 5.9 | 108.2% | 107–110% | 154% |
+
+This BCF and VCF compress less than the five above, so they do go to the new decoder. The
+performance cores of the i5-12600K have the same core design as this Xeon, so the two say
+little about other designs.
+
 **Tried on top of it, and not kept.** Single builds on the Illumina, HiFi and ONT tuning
 files, so differences of 1–2% are within layout noise.
 
@@ -1101,8 +1121,17 @@ rest without a trace.
 | HiFi, four files | 232,534 | 3.07 → 12.06 GB |
 | Illumina, one file | 13,500 | 0.15 → 0.88 GB |
 
-**Not done.** It has not been timed on AMD or server CPUs, checked on a whole Illumina genome,
-or run with the fuzz targets.
+- **On the Xeon** (2026-12-22, the same commit): the five HG002 files timed above, whole, with
+  `branchless-always`: 434,157 blocks, 4.46 → 28.04 GB, all matching their CRC32 and length.
+  The blocks left to the ordinary decoder were not counted.
+- **Generated streams** (same day; the generator is not in the repository): random complete
+  codes with codewords of up to 15 bits, and offsets that reach back to the first byte. This
+  decoder decoded all 433,000 valid streams itself, to the expected bytes. On 1.7 million
+  damaged ones the result was always the ordinary decoder's. 47,000 of the valid and 187,000
+  of the damaged streams ran under AddressSanitizer, with no errors.
+
+**Not done.** It has not been timed on AMD CPUs, checked on a whole Illumina genome, or run with
+the fuzz targets.
 
 ## 6. Where zflate's lead comes from, and its limits
 
