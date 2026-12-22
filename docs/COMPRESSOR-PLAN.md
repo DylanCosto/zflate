@@ -293,12 +293,13 @@ Pro it is still faster: level 1 went from 96–98% of libdeflate to 107% (HiFi B
 
 ISA-L 2.32.1's level 1 is 1.9–2.1 times as fast as zflate's on BAM, with output 1–9% larger. The
 feature `fast-level1` adds `Compressor::try_new_fast`, a greedy level 1 for inputs up to 65,535
-bytes. It is tuned for long reads, on which it is faster than ISA-L's on every BAM measured, with
+bytes a call. It is tuned for long reads, on which it is faster than ISA-L's on every BAM measured, with
 smaller output; where a setting traded one kind of data for another, long reads decided. The
 ordinary level 1 gives the same bytes as before, and compresses longer inputs for this one too.
 
 **The comparison with ISA-L is for AVX2 only.** The i5-12600K has no AVX-512, which ISA-L has code
-for and zflate has not, so on a Xeon such as Sapphire Rapids ISA-L may be ahead.
+for and zflate has not, so on a Xeon such as Sapphire Rapids ISA-L may be ahead: that has not
+been measured.
 [`benches/isal`](../benches/isal/README.md) repeats the comparison on another machine.
 
 **Results.** i5-12600K, one pinned P-core, each BGZF block compressed on its own, 8 MB from the
@@ -321,18 +322,22 @@ there were 20 processes. The desktop and a process monitor were running.
 | ONT, chrX and chrY | 242 | 480 | 649 | 1.35× (1.33–1.39) | −9.4% | 2.7× | −8.0% |
 | ONT, binned qualities (`ont.safe`) | 470 | 912 | 967 | 1.06× (1.03–1.10) | −1.0% | 2.1× | **+5.9%** |
 
+A separate run of `benches/isal` on the same machine (5 processes) agreed: 1.29× ISA-L on the
+chr22 HiFi file and 1.32× on chr20 ONT, and 1.23–1.38× with output 9–14% smaller on windows from
+four more places: HG002 and HG004 HiFi, HG003 ONT and phased ONT.
+
 Nanopore reads with binned qualities (here eight values) are the exception on size: they compress
 to a sixth, mostly by short matches, of which a table with half of the positions misses many.
 With all positions in the table that file came out 3% smaller, but no faster than from ISA-L.
 
-Against the levels in ordinary use (4 MB of each file, 3 processes):
+Against the levels in ordinary use (4 MB of each file, 5 processes):
 
 | | Level 3 | Level 5 | Level 6 |
 |---|---:|---:|---:|
-| HiFi, chr22 | 4.0×, −3.2% | 4.6×, −2.6% | 6.4×, −2.1% |
-| ONT, chr20 | 4.2×, +0.3% | 4.6×, +1.0% | 6.1×, +1.6% |
-| PacBio, binned (`pb.safe`) | 3.4×, −0.4% | 3.7×, +0.4% | 5.4×, +0.7% |
-| ONT, binned (`ont.safe`) | 3.0×, +13.6% | 3.6×, +15.8% | 5.0×, +18.4% |
+| HiFi, chr22 | 4.5×, −4.4% | 4.5×, −2.6% | 6.6×, −2.1% |
+| ONT, chr20 | 4.6×, −0.3% | 4.6×, +1.0% | 6.1×, +1.6% |
+| PacBio, binned (`pb.safe`) | 3.5×, −1.7% | 3.6×, +0.4% | 5.4×, +0.7% |
+| ONT, binned (`ont.safe`) | 3.4×, +12.1% | 3.4×, +15.8% | 4.9×, +18.4% |
 
 Other data, which nothing was tuned for (10 processes):
 
@@ -358,9 +363,10 @@ on long-read BAMs, 0.79–0.87 on Illumina's and 0.35–0.62 on variants. A comp
 
 *In a pipeline that writes long-read BAM:* yes, as that pipeline's own choice, on CPUs with AVX2.
 Raw HiFi and ONT come out 6–11% smaller than at level 1 at 2.5–2.8 times the speed, and within 2%
-of level 6's size at about 6 times its speed. Two conditions: if the qualities are binned, ONT output is 6% larger than
-level 1's and 18% larger than level 6's, so choose by whether size or speed matters; and on
-another CPU, measure first, since only Alder Lake has been. Without AVX2, keep an ordinary level.
+of level 6's size at about 6 times its speed. Two conditions: if the qualities are binned, ONT
+output is 6% larger than level 1's and 18% larger than level 6's, so choose by whether size or
+speed matters; and on another CPU, measure first, since only Alder Lake has been. Without AVX2,
+keep an ordinary level.
 
 *In the crate, as level 1 for everyone, or chosen automatically:* no.
 

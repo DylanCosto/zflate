@@ -58,6 +58,7 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
+      - run: cargo test --release --locked --features fast-level1
 
   aarch64:
     name: clippy and tests on ${{ matrix.name }}
@@ -81,3 +82,5 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo test --release --locked
+      # The experimental level 1's portable code.
+      - run: cargo test --release --locked --features fast-level1
