@@ -11,11 +11,11 @@ pub(crate) fn try_boxed_array<T: Clone, const N: usize>(value: T) -> Option<Box<
 }
 
 /// An array that starts with a cache line, so that no aligned vector in it crosses lines.
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 #[repr(C, align(64))]
 pub(crate) struct Aligned<T, const N: usize>(pub(crate) [T; N]);
 
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 impl<T, const N: usize> std::ops::Deref for Aligned<T, N> {
     type Target = [T; N];
 
@@ -25,7 +25,7 @@ impl<T, const N: usize> std::ops::Deref for Aligned<T, N> {
     }
 }
 
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 impl<T, const N: usize> std::ops::DerefMut for Aligned<T, N> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T; N] {
@@ -34,7 +34,7 @@ impl<T, const N: usize> std::ops::DerefMut for Aligned<T, N> {
 }
 
 /// As [`try_boxed_array`], aligned.
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 pub(crate) fn try_aligned_array<T: Clone, const N: usize>(value: T) -> Option<Box<Aligned<T, N>>> {
     // SAFETY: `Aligned` starts with its only field, as `repr(C)` has it: an array of `N` `T`s.
     unsafe { try_filled::<Aligned<T, N>, T, N>(value) }
@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(try_boxed_array::<(), 3>(()).as_deref(), Some(&[(); 3]));
     }
 
-    #[cfg(feature = "fast-level1")]
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     #[test]
     fn aligned_arrays_are_aligned() {
         let array = try_aligned_array::<u16, 100>(7).expect("memory");

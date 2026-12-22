@@ -58,7 +58,7 @@ pub(super) fn make_code(max_len: u32, freqs: &[u32], lens: &mut [u8], codewords:
 ///
 /// All of it is in vectors, over used and unused symbols alike: a codeword of `len` bits takes up
 /// 2^-`len` of a code, as a float just the ideal share with its fraction cleared.
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 #[inline(always)]
 pub(super) fn make_quick_code<const N: usize>(
     max_len: u32,
@@ -465,7 +465,7 @@ mod tests {
     }
 
     /// Codes of [`make_quick_code`] are valid, and nearly as good as [`make_code`]'s.
-    #[cfg(feature = "fast-level1")]
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     #[test]
     fn quick_codes() {
         fn build_quick<const N: usize>(freqs: &[u32; N], max_len: u32) {

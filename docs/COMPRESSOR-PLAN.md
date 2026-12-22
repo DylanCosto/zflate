@@ -421,17 +421,20 @@ output is 6% larger than level 1's and 18% larger than level 6's, so choose by w
 speed matters; and on another CPU, measure first, since only Alder Lake has been. Without AVX2,
 keep an ordinary level.
 
-*In the crate, as level 1 for everyone, or chosen automatically:* no.
+*In the crate:* level 1 uses it where the CPU has AVX2 and the input fits. **This is for trying
+out, and not decided: it waits for results from AMD (AVX-512) and Xeon CPUs.** Its costs:
 
-- Against level 1 its output is 9% larger on Illumina BAM and 6% on binned ONT.
-- It has been measured on one microarchitecture. AMD's gathers and store forwarding differ, and
-  aarch64 gets the portable code, which on x86-64 is often slower than level 1.
-- Choosing by CPU would make the same call give different bytes on different machines, and
-  choosing by content is a guess that has been wrong on new kinds of files (above). A wrong one
-  costs up to 15% in size, or half of the speed.
-- Only inputs up to 65,535 bytes are covered.
+- Level 1 gives different bytes on different machines. `try_new_fast` gives the same on all.
+- A level 1 compressor takes about 1.6 MB, not 1.06 MB.
+- Illumina BAM is about 9% larger and binned ONT 6%. Of the 24 other long-read BAMs above, 17 are
+  smaller, by 1–12%, and three up to 2% larger. The other four are 6–9% larger; their reads are
+  short (90–240 bases on average).
+- It has been measured on one microarchitecture. AMD's gathers and store forwarding differ.
+  Without AVX2, and on aarch64, level 1 is as before: the portable code is often slower.
+- Which inputs are BCF or VCF is a guess that has been wrong on new kinds of files (above). A
+  wrong one costs up to 15% in size, or half of the speed.
 
-So it stays a constructor of its own, which the writer that knows its data can call.
+In the tables here, "level 1" is the one without the fast parser.
 
 **What made it faster than ISA-L.** The first version was 1.4–1.6 times as fast as level 1. Each
 of these was measured on its own, on the tuning files and later `pb.safe`. Times are in cycles a

@@ -5,7 +5,7 @@
 mod bitstream;
 mod block;
 mod default_costs;
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 mod fast;
 mod huffman;
 mod matchfinder;
@@ -13,7 +13,7 @@ mod near_optimal;
 mod parse;
 mod split;
 mod tables;
-#[cfg(feature = "fast-level1")]
+#[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
 mod variants;
 
 use crate::alloc::try_box;
@@ -33,11 +33,11 @@ const LEVEL5: (u32, u32, u32) = (12, 3, 48);
 enum Strategy {
     /// Level 0: stored blocks only.
     Stored,
-    /// Level 1.
+    /// Level 1 on CPUs without AVX2.
     Fastest(HashTable),
-    /// The experimental level 1 for short inputs that do not look like variants, and the
-    /// ordinary one for the rest.
-    #[cfg(feature = "fast-level1")]
+    /// Level 1 on those with it: the fast parser for short inputs that do not look like
+    /// variants, and the same as [`Self::Fastest`] for the rest.
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     FastShort(fast::Fast, HashTable),
     /// Levels 2 to 4.
     Greedy(HashChains),
@@ -69,6 +69,15 @@ pub(crate) struct Deflater {
 impl Deflater {
     /// A compressor at `level`, 0 to 12, or `None` if its tables cannot be allocated.
     pub(crate) fn try_new(level: u8) -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        if level == 1 && fast::has_avx2() {
+            return Self::try_new_fast();
+        }
+        Self::try_new_ordinary(level)
+    }
+
+    /// As [`Self::try_new`], but level 1 is the same on every CPU, without the fast parser.
+    pub(crate) fn try_new_ordinary(level: u8) -> Option<Self> {
         let near_optimal =
             |max_search_depth, nice_match_length, passes, min_improvement, max_static| {
                 let params = NearOptimalParams {
@@ -124,10 +133,10 @@ impl Deflater {
         })
     }
 
-    /// The experimental level 1, or `None` if its tables cannot be allocated.
-    #[cfg(feature = "fast-level1")]
+    /// Level 1 with the fast parser, or `None` if its tables cannot be allocated.
+    #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     pub(crate) fn try_new_fast() -> Option<Self> {
-        let mut deflater = Self::try_new(1)?;
+        let mut deflater = Self::try_new_ordinary(1)?;
         let Strategy::Fastest(table) = deflater.strategy else {
             unreachable!("level 1's strategy")
         };
@@ -150,13 +159,13 @@ impl Deflater {
             Strategy::Fastest(table) => {
                 parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
             }
-            #[cfg(feature = "fast-level1")]
+            #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
             Strategy::FastShort(fast, _)
                 if data.len() <= SMALL_INPUT_MAX && !variants::look_like_variants(data) =>
             {
                 fast.compress(&mut ctx.coder, data, &mut w);
             }
-            #[cfg(feature = "fast-level1")]
+            #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
             Strategy::FastShort(_, table) => {
                 parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
             }

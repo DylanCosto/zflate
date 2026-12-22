@@ -156,15 +156,30 @@ fn levels() -> Vec<(String, Compressor)> {
         .collect()
 }
 
-/// The experimental level 1.
-fn experimental() -> Vec<(String, Compressor)> {
-    #[cfg(not(feature = "fast-level1"))]
-    return Vec::new();
-    #[cfg(feature = "fast-level1")]
-    vec![(
-        "fast level 1".into(),
-        Compressor::try_new_fast().expect("memory"),
-    )]
+/// The level 1 of CPUs without AVX2, and the one of those with it, whichever this has.
+fn other_level_1s() -> Vec<(String, Compressor)> {
+    let ordinary = Compressor::try_new_ordinary_level_1().expect("memory");
+    vec![
+        ("ordinary level 1".into(), ordinary),
+        #[cfg(feature = "fast-level1")]
+        (
+            "fast level 1".into(),
+            Compressor::try_new_fast().expect("memory"),
+        ),
+    ]
+}
+
+/// Whether level 1 uses the fast parser here.
+fn has_fast_level_1() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return !cfg!(feature = "force-portable")
+        && is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("popcnt");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 fn round_trip(compressors: Vec<(String, Compressor)>, inputs: &[Vec<u8>], formats: &[Format]) {
@@ -195,7 +210,7 @@ fn round_trip(compressors: Vec<(String, Compressor)>, inputs: &[Vec<u8>], format
 
 #[test]
 fn synthetic_round_trips() {
-    let compressors = levels().into_iter().chain(experimental()).collect();
+    let compressors = levels().into_iter().chain(other_level_1s()).collect();
     round_trip(
         compressors,
         &synthetic_inputs(),
@@ -277,7 +292,7 @@ fn fast_level_1_edges() {
     let mut data = noise[..30_000].to_vec();
     data[20_000..20_004].fill(0);
     inputs.push(data);
-    round_trip(experimental(), &inputs, &[Format::Deflate]);
+    round_trip(other_level_1s(), &inputs, &[Format::Deflate]);
 }
 
 /// Lines as in a VCF of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of
@@ -303,7 +318,7 @@ fn fast_level_1_finds_genotypes() {
     }
     data.truncate(65_000);
     let mut out = vec![0; deflate_compress_bound(data.len())];
-    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut level_1 = Compressor::try_new_ordinary_level_1().expect("memory");
     let mut fast = Compressor::try_new_fast().expect("memory");
     let [level_1, fast] = [&mut level_1, &mut fast]
         .map(|c| compress(c, Format::Deflate, &data, &mut out).expect("room"));
@@ -345,14 +360,21 @@ fn fast_level_1_leaves_variants_to_level_1() {
         out
     };
     let mut fast = new_fast();
-    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut level_1 = Compressor::try_new_ordinary_level_1().expect("memory");
     for data in [&vcf, &reads, &reads, &vcf, &vcf, &reads, &vcf] {
         let out = output(&mut fast, data);
+        // Level 1 is one or the other.
+        let default = output(
+            &mut Compressor::new(CompressionLevel::new(1).expect("level")),
+            data,
+        );
+        let ordinary = output(&mut level_1, data);
+        assert!(default == if has_fast_level_1() { &out } else { &ordinary }[..]);
         assert!(
             out == output(&mut new_fast(), data),
             "depends on earlier inputs"
         );
-        assert_eq!(out == output(&mut level_1, data), data == &vcf);
+        assert_eq!(out == ordinary, data == &vcf);
     }
 }
 
@@ -363,7 +385,7 @@ fn fast_level_1_leaves_variants_to_level_1() {
 fn fast_level_1_long_inputs() {
     let text = words(&mut Rng(0x2545_F491_4F6C_DD1D), 200_000);
     let mut fast = Compressor::try_new_fast().expect("memory");
-    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut level_1 = Compressor::try_new_ordinary_level_1().expect("memory");
     let mut out = [(); 2].map(|()| vec![0; deflate_compress_bound(text.len())]);
     for len in [65_536, 1000, 200_000, 65_535, 131_072] {
         let data = &text[..len];
@@ -385,7 +407,7 @@ fn real_block_round_trips() {
         .into_iter()
         .filter(|d| seen.insert(d.clone()))
         .collect();
-    let compressors = levels().into_iter().chain(experimental()).collect();
+    let compressors = levels().into_iter().chain(other_level_1s()).collect();
     round_trip(compressors, &inputs, &[Format::Deflate]);
 }
 
@@ -412,6 +434,10 @@ fn stored_blocks_fail_cleanly_in_a_small_buffer() {
 /// a few bytes, for tiny ones), and all of them together within 0.2%. Checking only the
 /// total once let a table error that cost 3% on VCF text through.
 ///
+/// Level 1 on a CPU with AVX2 has another parser, and one input, a block of BAM, is 4.1%
+/// larger: it gets 5%, and the same 0.2% for all together. The level 1 of other CPUs is
+/// checked on every CPU, to 1%.
+///
 /// Level 5 is the exception: it searches less deeply than libdeflate's and takes no 3-byte
 /// matches, for 23-26% more speed on real BAMs and 22-42% on other files, at -1% to +1.5%
 /// size on them. Small synthetic inputs, like the repetitive text here, can lose more; it
@@ -423,14 +449,25 @@ fn sizes_track_libdeflate() {
     inputs.retain(|d| seen.insert(d.clone()));
     let mut rng = Rng(42);
     inputs.push(words(&mut rng, 1_000_000));
-    for level in 0..=12 {
-        let mut c = Compressor::new(CompressionLevel::new(level).expect("level"));
+    let ordinary = Compressor::try_new_ordinary_level_1().expect("memory");
+    let compressors = (0..=12)
+        .map(|level| {
+            (
+                level,
+                Compressor::new(CompressionLevel::new(level).expect("level")),
+            )
+        })
+        .chain([(1, ordinary)]);
+    for (i, (level, mut c)) in compressors.enumerate() {
+        let fast = i == 1 && has_fast_level_1();
         let mut lc = libdeflater::Compressor::new(
             libdeflater::CompressionLvl::new(i32::from(level)).expect("level"),
         );
         let (mut ours, mut theirs) = (0, 0);
         let (per_input, total) = if level == 5 {
             (1.03, 1.03)
+        } else if fast {
+            (1.05, 1.002)
         } else {
             (1.01, 1.002)
         };

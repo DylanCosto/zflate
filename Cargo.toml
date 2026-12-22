@@ -23,7 +23,7 @@ force-portable = []
 branchless = []
 # Testing only: use it for every stream, also where the ordinary decoder is faster.
 branchless-always = ["branchless"]
-# Experimental: `Compressor::try_new_fast`, a faster level 1 for BGZF-sized inputs.
+# `Compressor::try_new_fast`: the level 1 that CPUs with AVX2 have, on every CPU.
 fast-level1 = []
 
 [lints.clippy]

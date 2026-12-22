@@ -23,8 +23,9 @@ const USAGE: &str = "usage: isal-race [-n RUNS] [-r ROUNDS] [-m MB] [-c CODEC,..
   ROUNDS   timings per process, of which the fastest counts (default 5)
   MB       how much of each file to use, compressed, from its middle (default 8)
   FILE     BGZF; FILE@0.2 centres the window at 20% of it
-  CODECs   isal0-3, fast (try_new_fast), zflate0-12, libdeflate0-12;
-           the others are compared with the first (default isal1,fast,zflate1)";
+  CODECs   isal0-3, fast (try_new_fast), ordinary (level 1 without AVX2's parser),
+           zflate0-12, libdeflate0-12; the others are compared with the first
+           (default isal1,fast,ordinary)";
 
 type Codec = Box<dyn FnMut(&[u8], &mut [u8]) -> usize>;
 
@@ -38,6 +39,7 @@ fn codec(name: &str) -> Codec {
     };
     match &name[..split] {
         "fast" => zflate(zflate::Compressor::try_new_fast().expect("memory")),
+        "ordinary" => zflate(zflate::Compressor::try_new_ordinary_level_1().expect("memory")),
         "zflate" => {
             let level = zflate::CompressionLevel::new(level as u8).expect("a zflate level");
             zflate(zflate::Compressor::new(level))
@@ -134,7 +136,7 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn main() {
     let (mut runs, mut rounds, mut mb) = (10, 5, 8);
-    let mut names = String::from("isal1,fast,zflate1");
+    let mut names = String::from("isal1,fast,ordinary");
     let (mut paths, mut is_child) = (Vec::new(), false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
