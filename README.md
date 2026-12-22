@@ -9,8 +9,8 @@ blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 - **BGZF decompression** tuned for x86-64 and Apple silicon. The
   [performance log](docs/PERFORMANCE-LOG.md#515-x86-64-bgzf-comparison-with-libdeflate-127)
   compares seven inputs with libdeflate 1.27 on x86-64, including the cases where it wins.
-- **Compression at libdeflate's sizes**, at every level from 0 to 12, with level 5 tuned
-  for speed.
+- **Compression at libdeflate's sizes**, at levels 0 to 12, with level 5 tuned for speed, and
+  on x86-64 CPUs with AVX2 [level 1 too](#levels), mostly for long reads.
 - **No C code and no dependencies.** CPU features are detected at run time.
 
 ## Use
@@ -19,10 +19,10 @@ Add [zflate](https://crates.io/crates/zflate) to your Rust project with Rust 1.9
 or later. It is a library. The example below runs as `src/main.rs` in a binary project.
 
 ```sh
-cargo add zflate@1.0.1
+cargo add zflate@1.1.0
 ```
 
-[API documentation](https://docs.rs/zflate/1.0.1/zflate/)
+[API documentation](https://docs.rs/zflate/1.1.0/zflate/)
 
 ```rust
 use zflate::{CompressionLevel, Compressor, Decompressor, deflate_compress_bound};
@@ -60,16 +60,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `branchless`, on by default, decodes with a branch-free decoder on x86-64 CPUs with AVX2 and
 BMI2. On the BAM files measured it is 5–40% faster than zflate's ordinary decoder, which still
 decodes data that compresses more than 8:1, and everything on other CPUs. The results and
-errors are the same. It adds about 22 KB to each `Decompressor`. Releases up to 1.0.1 do not
-have it. To leave it out, set `default-features = false`:
+errors are the same. It adds about 22 KB to each `Decompressor`. It is new in 1.1.0. To leave
+it out, set `default-features = false`:
 
 ```toml
-zflate = { git = "https://github.com/DylanCosto/zflate", default-features = false }
+zflate = { version = "1.1", default-features = false }
 ```
 
 `fast-level1`, off by default, adds `Compressor::try_new_fast`, which gives the bytes that
 level 1 gives on x86-64 CPUs with AVX2 on every CPU. Without AVX2 it is often slower than the
-level 1 those CPUs have. Releases up to 1.0.1 do not have it
+level 1 those CPUs have. It is new in 1.1.0
 ([results](docs/COMPRESSOR-PLAN.md#an-experimental-level-1-for-bam-fast-level1)).
 
 ## Levels
