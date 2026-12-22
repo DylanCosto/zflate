@@ -376,8 +376,9 @@ impl Decompressor {
 /// Level 1 depends on the CPU. On x86-64 with AVX2 it has a faster parser for inputs of up to
 /// 65,535 bytes that do not look like BCF or VCF, so **the compressed bytes differ between
 /// CPUs**; what they decompress to does not. On long reads that is 1.9 to 2.5 times as fast, and
-/// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and Nanopore reads with
-/// binned qualities about 6%. A compressor then takes about 1.6 MB, and 1.06 MB elsewhere.
+/// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and parts of a file of
+/// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). A compressor
+/// then takes about 1.6 MB, and 1.06 MB elsewhere.
 /// Elsewhere, and for other inputs, level 1 is as libdeflate's.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CompressionLevel(u8);

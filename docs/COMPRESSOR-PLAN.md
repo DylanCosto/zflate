@@ -330,6 +330,8 @@ four more places: HG002 and HG004 HiFi, HG003 ONT and phased ONT.
 Nanopore reads with binned qualities (here eight values) are the exception on size: they compress
 to a sixth, mostly by short matches, of which a table with half of the positions misses many.
 With all positions in the table that file came out 3% smaller, but no faster than from ISA-L.
+The +5.9% is for the 8 MB timed, from the middle of the file. Over the whole file (1.07 GB) the
+output is 2.4% smaller than level 1's, at 2.15 times its speed (one run).
 
 Against the levels in ordinary use (4 MB of each file, 5 processes):
 
@@ -417,19 +419,20 @@ FASTQ and SAM text have as many separators as VCF, and go to level 1 too.
 *In a pipeline that writes long-read BAM:* yes, as that pipeline's own choice, on CPUs with AVX2.
 Raw HiFi and ONT come out 6–11% smaller than at level 1 at 2.5–2.8 times the speed, and within 2%
 of level 6's size at about 6 times its speed. Two conditions: if the qualities are binned, ONT
-output is 6% larger than level 1's and 18% larger than level 6's, so choose by whether size or
-speed matters; and on another CPU, measure first, since only Alder Lake has been. Without AVX2,
-keep an ordinary level.
+output can be larger (in the part timed, 6% more than level 1's and 18% more than level 6's), so
+choose by whether size or speed matters; and on another CPU, measure first, since only Alder Lake
+has been. Without AVX2, keep an ordinary level.
 
-*In the crate:* level 1 uses it where the CPU has AVX2 and the input fits. **This is for trying
-out, and not decided: it waits for results from AMD (AVX-512) and Xeon CPUs.** Its costs:
+*In the crate:* yes. Level 1 uses it where the CPU has AVX2 and the input fits, because long reads
+are what zflate is tuned for first. Its costs:
 
 - Level 1 gives different bytes on different machines. `try_new_fast` gives the same on all.
 - A level 1 compressor takes about 1.6 MB, not 1.06 MB.
-- Illumina BAM is about 9% larger and binned ONT 6%. Of the 24 other long-read BAMs above, 17 are
+- Illumina BAM is about 9% larger, and parts of binned ONT up to 6%. Of the 24 other long-read BAMs above, 17 are
   smaller, by 1–12%, and three up to 2% larger. The other four are 6–9% larger; their reads are
   short (90–240 bases on average).
-- It has been measured on one microarchitecture. AMD's gathers and store forwarding differ.
+- It has been measured on one microarchitecture (Alder Lake), not on AMD, nor on a CPU with
+  AVX-512. AMD's gathers and store forwarding differ.
   Without AVX2, and on aarch64, level 1 is as before: the portable code is often slower.
 - Which inputs are BCF or VCF is a guess that has been wrong on new kinds of files (above). A
   wrong one costs up to 15% in size, or half of the speed.

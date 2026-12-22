@@ -90,8 +90,8 @@ fast as ISA-L's level 1, with smaller output than ISA-L's. ISA-L also has AVX-51
 that CPU cannot run, so the comparison says nothing about a CPU with AVX-512. It has costs:
 
 - The compressed bytes depend on the CPU. What they decompress to does not.
-- Illumina BAM is about 9% larger, and Nanopore reads with binned qualities about 6%. The other
-  seven BAMs were 6–11% smaller.
+- Illumina BAM is about 9% larger. The long-read BAMs were 6–11% smaller, except one of Nanopore
+  reads with binned qualities: 2% smaller as a whole, but 6% larger in the part timed.
 - A compressor takes about 1.6 MB, not 1.06 MB.
 
 Level 5 searches less deeply than libdeflate's and takes no 3-byte matches: on BAM, BCF and
