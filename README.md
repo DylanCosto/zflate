@@ -31,7 +31,7 @@ cargo add zflate
 
 ### BGZF files
 
-The `bgzf` module, new in 1.2.0, does what `bgzip` does, on one thread or several:
+The `bgzf` module, new in 1.1.0, does what `bgzip` does, on one thread or several:
 
 ```rust
 use std::{fs::File, thread::available_parallelism};
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Choosing a level
 
-**The default is level 1**, for speed on long reads. Up to 1.1.0, `CompressionLevel::default()` was
+**The default is level 1**, for speed on long reads. Before 1.1.0, `CompressionLevel::default()` was
 level 6, as libdeflate's is. For smaller files, ask for another:
 
 ```rust
@@ -225,7 +225,7 @@ errors are the same. It adds about 22 KB to each `Decompressor`. To leave it out
 `default-features = false`:
 
 ```toml
-zflate = { version = "1.2", default-features = false }
+zflate = { version = "1.1", default-features = false }
 ```
 
 `fast-level1`, off by default, adds `Compressor::try_new_fast`, which gives the bytes that

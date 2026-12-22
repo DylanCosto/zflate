@@ -391,7 +391,7 @@ impl CompressionLevel {
     /// The fastest compression.
     pub const FASTEST: Self = Self(1);
     /// The default: level 1, for speed on long reads. It was level 6, as libdeflate's and zlib's
-    /// is, before zflate 1.2.0. Level 6 suits files that are kept rather than passed on: next to
+    /// is, before zflate 1.1.0. Level 6 suits files that are kept rather than passed on: next to
     /// it, level 1's long-read BAMs were 1% smaller to 3% larger, but Illumina BAM 20% larger,
     /// BCF 33% and a CSV file 44%.
     pub const DEFAULT: Self = Self::FASTEST;
