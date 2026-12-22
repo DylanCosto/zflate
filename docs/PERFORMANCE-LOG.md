@@ -1139,6 +1139,28 @@ rest without a trace.
 
 **Not done.** It has not been timed on AMD CPUs or checked on a whole Illumina genome.
 
+### 5.19 BGZF on several threads, and the README's figures (i5-12600K)
+
+2026-12-22, commit `a894611` of `feat/bgzf`, Rust 1.98.0, libdeflate 1.26, ISA-L 2.32.1, htslib
+1.24. A desktop in use, with files in `/dev/shm`; the one-core runs on CPU 8. The files are an ONT
+BAM (307 MB), a HiFi BAM (123 MB), an Illumina BAM, a GIAB BCF and a 1000 Genomes VCF.
+
+- Compression: `isal-race -n 7 -c libdeflate1,zflate1,isal1`, on 8 MB of each BAM. The speeds
+  against libdeflate's had a standard deviation of at most 0.031.
+- Decompression: `examples/compare`, 7 rounds.
+- Whole files: `examples/bgzf` and `bgzip -@`, in turns, the median of 9 runs (3 on one thread).
+
+**What made the threads faster than bgzip.** The first version took parts of 16 MiB, one after
+another: read, decompress on all threads, write. With 8 and 16 threads it took 1.4 times as long as
+bgzip to decompress, though 1.15 times as fast on one. Smaller batches in a part, and codecs kept
+between parts, helped compression only. What worked is that each thread reads a batch of about 6
+blocks itself, in turn, and works on it at once. Reading and writing then overlap the rest, and a
+batch stays in one core's cache. On 16 threads, ONT decompression went from 0.20 s to 0.10 s, and
+bgzip takes 0.13 s. Batches of 16 blocks were 4–14% slower than of 4.
+
+A batch holds at most 512 KB of data, not only a share of the file: 128 KB of zeros, compressed,
+would be some 90 MB.
+
 ## 6. Where zflate's lead comes from, and its limits
 
 - **Match-heavy data (x.bam-like BAM, BCF, VCF).** ~95% of decode time is Huffman decoding:
