@@ -1,6 +1,8 @@
 //! Ending a block: building its Huffman codes from the symbol frequencies, costing the three
 //! block types exactly, and writing the cheapest.
 
+#[cfg(feature = "fast-level1")]
+use super::fast::Token;
 use super::{
     bitstream::BitWriter,
     huffman::{codewords_from_lens, make_code},
@@ -132,10 +134,13 @@ pub(super) const OPTIMUM_OFFSET_SHIFT: u32 = 9;
 pub(super) const OPTIMUM_LEN_MASK: u32 = (1 << OPTIMUM_OFFSET_SHIFT) - 1;
 
 /// What a block is made of: sequences of literals and matches, from the greedy and lazy
-/// parsers, or the near-optimal parser's path through the block's nodes.
+/// parsers, the near-optimal parser's path through the block's nodes, or the fast parser's
+/// tokens.
 pub(super) enum Body<'a> {
     Sequences(&'a [Sequence]),
     Optimum(&'a [OptimumNode]),
+    #[cfg(feature = "fast-level1")]
+    Tokens(&'a [Token]),
 }
 
 /// The state for ending blocks, kept between them and between calls.
@@ -332,6 +337,8 @@ impl BlockCoder {
             match body {
                 Body::Sequences(seqs) => write_sequences(&mut local, &self.write, data, seqs),
                 Body::Optimum(nodes) => write_optimum(&mut local, &self.write, data.len(), nodes),
+                #[cfg(feature = "fast-level1")]
+                Body::Tokens(tokens) => tokens::write(&mut local, &self.write, tokens),
             }
             *w = local;
             let (bits, len) = unpacked(self.write.end_of_block);
@@ -564,6 +571,172 @@ fn write_match(w: &mut BitWriter<'_>, tables: &WriteTables, length: u32, offset:
         u32::from(OFFSET_EXTRA_BITS[slot]),
     );
     w.flush();
+}
+
+/// Writing the fast parser's tokens.
+#[cfg(feature = "fast-level1")]
+mod tokens {
+    use super::{WriteTables, unpacked};
+    use crate::deflate::{
+        bitstream::BitWriter,
+        fast::{NO_OFFSET, TOKEN_EXTRA_SHIFT, TOKEN_SLOT_SHIFT, TOKEN_SYMS, Token},
+        tables::{MAX_MATCH_LEN, MIN_MATCH_LEN, NUM_LITERALS, OFFSET_EXTRA_BITS},
+    };
+
+    /// What each part of a token becomes.
+    struct Tables {
+        /// A literal's codeword, or a length's and its extra bits, with their count above bit
+        /// 24, as in [`WriteTables`].
+        syms: [u32; TOKEN_SYMS],
+        /// An offset slot's codeword; its length above bit 16; that and its extra bits' count
+        /// above bit 24. All 0 for a literal.
+        slots: [u32; 32],
+    }
+
+    pub(super) fn write(w: &mut BitWriter<'_>, write: &WriteTables, tokens: &[Token]) {
+        let mut tables = Tables {
+            syms: [0; TOKEN_SYMS],
+            slots: [0; 32],
+        };
+        let (literals, lengths) = tables.syms.split_at_mut(NUM_LITERALS);
+        literals.copy_from_slice(&write.literal);
+        lengths.copy_from_slice(&write.length[MIN_MATCH_LEN as usize..=MAX_MATCH_LEN as usize]);
+        for (slot, entry) in tables.slots[..NO_OFFSET as usize].iter_mut().enumerate() {
+            let (codeword, len) = unpacked(write.offset[slot]);
+            *entry = codeword | len << 16 | (len + u32::from(OFFSET_EXTRA_BITS[slot])) << 24;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::deflate::fast::has_avx2() {
+            // SAFETY: the CPU has the features.
+            let rest = unsafe { x86::write(w, &tables, tokens) };
+            return write_portable(w, &tables, rest);
+        }
+        write_portable(w, &tables, tokens);
+    }
+
+    fn write_portable(w: &mut BitWriter<'_>, tables: &Tables, tokens: &[Token]) {
+        for &token in tokens {
+            // At most 47 bits with the 7 that may be pending.
+            let (bits, len) = unpacked(tables.syms[token as usize & (TOKEN_SYMS - 1)]);
+            w.add(bits, len);
+            let slot = tables.slots[(token >> TOKEN_SLOT_SHIFT & 31) as usize];
+            let codeword_len = slot >> 16 & 0xff;
+            w.add(slot & 0xffff, codeword_len);
+            w.add(token >> TOKEN_EXTRA_SHIFT, (slot >> 24) - codeword_len);
+            w.flush();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod x86 {
+        use std::arch::x86_64::*;
+
+        use super::{BitWriter, TOKEN_EXTRA_SHIFT, TOKEN_SLOT_SHIFT, TOKEN_SYMS, Tables, Token};
+
+        /// Room for eight tokens at 47 bits each, and the last store's 8 bytes.
+        const GROUP_ROOM: usize = 64;
+
+        /// Writes the tokens eight at a time, and returns the rest: the last few, and any that
+        /// come within [`GROUP_ROOM`] of the output's end.
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        pub(super) fn write<'t>(
+            w: &mut BitWriter<'_>,
+            tables: &Tables,
+            tokens: &'t [Token],
+        ) -> &'t [Token] {
+            let low_half = _mm256_set1_epi64x(0xffff_ffff);
+            // A local writer stays in registers.
+            let mut local = std::mem::replace(w, BitWriter::new(&mut []));
+            let mut rest = tokens;
+            while let Some((eight, after)) = rest.split_first_chunk::<8>()
+                && local.room() >= GROUP_ROOM
+            {
+                rest = after;
+                // SAFETY: the array is 32 bytes.
+                let token = unsafe { _mm256_loadu_si256(eight.as_ptr().cast()) };
+                let sym = _mm256_and_si256(token, _mm256_set1_epi32(TOKEN_SYMS as i32 - 1));
+                let slot = _mm256_and_si256(
+                    _mm256_srli_epi32::<{ TOKEN_SLOT_SHIFT as i32 }>(token),
+                    _mm256_set1_epi32(31),
+                );
+                // SAFETY: the indices are below 512 and 32, the tables' lengths.
+                let (sym, slot) = unsafe {
+                    (
+                        _mm256_i32gather_epi32::<4>(tables.syms.as_ptr().cast(), sym),
+                        _mm256_i32gather_epi32::<4>(tables.slots.as_ptr().cast(), slot),
+                    )
+                };
+                // Each token's two halves: the symbol's bits, then the offset's codeword and
+                // extra bits.
+                let sym_len = _mm256_srli_epi32::<24>(sym);
+                let sym = _mm256_and_si256(sym, _mm256_set1_epi32(0xff_ffff));
+                let offset_len = _mm256_srli_epi32::<24>(slot);
+                let codeword_len =
+                    _mm256_and_si256(_mm256_srli_epi32::<16>(slot), _mm256_set1_epi32(0xff));
+                let extra = _mm256_srli_epi32::<{ TOKEN_EXTRA_SHIFT as i32 }>(token);
+                let offset = _mm256_or_si256(
+                    _mm256_and_si256(slot, _mm256_set1_epi32(0xffff)),
+                    _mm256_sllv_epi32(extra, codeword_len),
+                );
+                let len = _mm256_add_epi32(sym_len, offset_len);
+                // The even tokens and the odd ones, joined to 64 bits each.
+                let even = _mm256_or_si256(
+                    _mm256_and_si256(sym, low_half),
+                    _mm256_sllv_epi64(
+                        _mm256_and_si256(offset, low_half),
+                        _mm256_and_si256(sym_len, low_half),
+                    ),
+                );
+                let odd = _mm256_or_si256(
+                    _mm256_srli_epi64::<32>(sym),
+                    _mm256_sllv_epi64(
+                        _mm256_srli_epi64::<32>(offset),
+                        _mm256_srli_epi64::<32>(sym_len),
+                    ),
+                );
+                let even_len = _mm256_and_si256(len, low_half);
+                let odd_len = _mm256_srli_epi64::<32>(len);
+                let pair_len = _mm256_add_epi64(even_len, odd_len);
+                let mut put = |bits: i64, len: i64| {
+                    // SAFETY: the group had `GROUP_ROOM` bytes: at most seven writes of 6
+                    // bytes each come before this one, which needs 8.
+                    unsafe { local.add_and_flush_unchecked(bits as u64, len as u32) };
+                };
+                let too_long = _mm256_cmpgt_epi64(pair_len, _mm256_set1_epi64x(56));
+                if _mm256_testz_si256(too_long, too_long) != 0 {
+                    let pair = _mm256_or_si256(even, _mm256_sllv_epi64(odd, even_len));
+                    let (a, b) = (
+                        _mm256_castsi256_si128(pair),
+                        _mm256_extracti128_si256::<1>(pair),
+                    );
+                    let (a_len, b_len) = (
+                        _mm256_castsi256_si128(pair_len),
+                        _mm256_extracti128_si256::<1>(pair_len),
+                    );
+                    put(_mm_cvtsi128_si64(a), _mm_cvtsi128_si64(a_len));
+                    put(_mm_extract_epi64::<1>(a), _mm_extract_epi64::<1>(a_len));
+                    put(_mm_cvtsi128_si64(b), _mm_cvtsi128_si64(b_len));
+                    put(_mm_extract_epi64::<1>(b), _mm_extract_epi64::<1>(b_len));
+                } else {
+                    // Two long matches side by side.
+                    let array = |v: __m256i| {
+                        let mut array = [0i64; 4];
+                        // SAFETY: the array is 32 bytes.
+                        unsafe { _mm256_storeu_si256(array.as_mut_ptr().cast(), v) };
+                        array
+                    };
+                    let (even, odd) = (array(even), array(odd));
+                    let (even_len, odd_len) = (array(even_len), array(odd_len));
+                    for i in 0..4 {
+                        put(even[i], even_len[i]);
+                        put(odd[i], odd_len[i]);
+                    }
+                }
+            }
+            *w = local;
+            rest
+        }
+    }
 }
 
 #[cfg(test)]

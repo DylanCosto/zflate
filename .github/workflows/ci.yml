@@ -41,6 +41,10 @@ jobs:
       # The ordinary decoder alone, and the branch-free one for every stream.
       - run: cargo test --release --locked --no-default-features
       - run: cargo test --locked --features branchless-always
+      # The experimental level 1, with AVX2 and without.
+      - run: cargo clippy --all-targets --locked --features fast-level1 -- -D warnings
+      - run: cargo test --release --locked --features fast-level1
+      - run: cargo test --release --locked --features fast-level1,force-portable
 
   msrv:
     name: clippy and tests on the minimum supported Rust (1.91.0)

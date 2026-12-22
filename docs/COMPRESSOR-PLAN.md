@@ -288,3 +288,90 @@ is about 3% of level 1's time on `ilmn.chr20.bam` (a `memset`), and it no longer
 the 128 KiB L1 cache of Apple silicon's performance cores, as libdeflate's does. On an M4
 Pro it is still faster: level 1 went from 96–98% of libdeflate to 107% (HiFi BAM), 121%
 (ONT BAM) and 99.4% (VCF), with smaller output (`PERFORMANCE-LOG.md` §5.14).
+
+### An experimental level 1 for BAM (`fast-level1`)
+
+ISA-L 2.32.1's level 1 is 1.9–2.1 times as fast as zflate's on BAM, with output 1.4–9%
+larger. How much of that can Rust have? The feature `fast-level1` adds
+`Compressor::try_new_fast`, a level 1 for inputs up to 65,535 bytes; the ordinary level 1 is
+as it was.
+
+**Results.** i5-12600K, one pinned P-core, each BGZF block compressed on its own, medians of
+7 rounds in a mixed order, 4 MB windows; a second run agreed within 5% on every ratio. Speed is
+relative to zflate's level 1, whose own is given; size is the change from its output.
+libdeflate decoded every output, and the bytes were compared. The settings were chosen on the
+first three files only.
+
+| File | Level 1 | ISA-L 1 | Greedy | Lazy |
+|---|---:|---:|---:|---:|
+| Illumina, chr20 | 383 MiB/s | 1.98×, +8.4% | 1.56×, +2.8% | 1.35×, +1.2% |
+| HiFi, chr22 | 274 MiB/s | 1.97×, +2.7% | 1.50×, −6.3% | 1.24×, −6.8% |
+| ONT, chr20 | 237 MiB/s | 1.94×, +1.4% | 1.57×, −6.2% | 1.35×, −6.9% |
+| *Held out:* Illumina (WhatsHap) | 415 MiB/s | 1.96×, +9.1% | 1.45×, +2.6% | 1.29×, +0.9% |
+| PacBio (`pb.safe`) | 341 MiB/s | 2.08×, +3.8% | 1.37×, −5.3% | 1.19×, −5.7% |
+| HiFi, Revio HG002 | 289 MiB/s | 2.00×, +2.4% | 1.43×, −5.6% | 1.26×, −5.9% |
+| ONT (WhatsHap) | 237 MiB/s | 1.95×, +1.5% | 1.53×, −6.5% | 1.27×, −7.2% |
+| ONT with methylation, HG002 | 225 MiB/s | 1.96×, +2.0% | 1.59×, −5.1% | 1.36×, −5.7% |
+| ONT, chrX and chrY | 222 MiB/s | 2.00×, +1.6% | 1.62×, −6.7% | 1.36×, −7.3% |
+
+On variant files it is not an improvement (5 rounds, 2 MB windows):
+
+| File | Greedy | Lazy |
+|---|---:|---:|
+| `giab.bcf` | 1.15×, +9.0% | 1.05×, +7.2% |
+| `kg.bcf` | 0.73×, +2.2% | 0.71×, +1.0% |
+| `kg.vcf.gz` | 0.61×, +5.0% | 0.64×, +3.1% |
+| `single.vcf.gz` | 1.13×, +12.1% | 1.02×, +6.5% |
+
+Their long periodic matches are what level 1's skipped inserts are good at, and the first pass
+here visits every position. So this is a level for BAM, not a new level 1.
+
+Without AVX2 (`force-portable`), the greedy parse is 1.00–1.11 times as fast as level 1 on the
+first three files, and the lazy one 0.87–0.94 times.
+
+**What ISA-L's ideas give, one at a time**, in level 1's own structure (tuning files: Illumina,
+HiFi, ONT):
+
+| Change to level 1 | Speed | Size |
+|---|---|---|
+| One candidate a bucket | 1.13×, 1.15×, 1.15× | +2.4%, +0.7%, +1.0% |
+| … and 16-bit entries, 8K of them | 1.14×, 1.05×, 1.01× | +3.4%, +1.1%, +1.5% |
+| … and 16-bit entries, 32K of them | 1.22×, 1.07×, 0.96× | +2.6%, +0.7%, +1.0% |
+| Two inserts a match | 1.21×, 1.15×, 1.14× | +6.9%, +2.8%, +1.8% |
+| One candidate and two inserts | 1.48×, 1.40×, 1.35× | +9.4%, +3.7%, +2.9% |
+| Tokens to bits with AVX2 (in the new parser) | 6.3 → about 4.6 cycles a token | none |
+
+The greedy parse is not on the list: level 1 has it already.
+
+**Why the new structure.** ISA-L makes about as many matches as level 1, so it is not doing
+less. Level 1 takes over 100 cycles a match: on long reads two matches in three follow another at
+once, and nearly half are 4 bytes long, and the CPU predicts neither. Making one step free of branches was not enough,
+because each step then waits for the one before it, about 65 cycles of loads in a row. Four
+chunks parsed in turn fill that wait. The steps, in cycles a byte on HiFi:
+
+| | Parse |
+|---|---:|
+| One chunk at a time | 5.7 |
+| Four fixed quarters of the input | 3.5–4.0 |
+| Four lanes, each taking the next 4 KiB chunk when it is done | 2.9 |
+| … with a last hidden branch removed | 2.6 |
+
+LLVM puts that branch back however the condition is written, since most of a step is unused
+without a match; an empty `asm!` hides the value from it.
+
+**Block splitting** is where the size comes from. A HiFi read is its bases and then its
+qualities, which share no code well: levels 3 to 5 make 4–5 blocks of 64 KiB, level 1
+makes one or two. Splitting costs about 17,000 cycles a block, mostly in building and
+writing its codes, so a block must save 1,000 bits (`SPLIT_COST`). At 600 the output is 0.3–0.8
+points smaller and the speed 3% lower; at 1,500, 0.4–1.2 points larger and 3% higher.
+Without any splitting (not in the crate), the greedy parse reaches 1.56–1.92 times level 1's
+speed at +0.8–2.8% size: most of ISA-L's lead, with smaller output than ISA-L's on all files but
+one (ONT with methylation, +2.4% against +1.9%).
+
+**What did not work:** probing four positions a step with inserts into the table as it goes
+(1.2–1.6×: the chain of loads again); dropping 4-byte matches at long offsets (0.3–1.8
+points smaller on long reads, 6–13% slower).
+
+**Not done:** faster Huffman code building, which would help every level and this one most;
+skipping the first pass inside long matches, for BCF and VCF; other CPUs. Gathers are slow on
+some, and only Alder Lake was measured.

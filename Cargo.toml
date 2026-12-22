@@ -23,6 +23,8 @@ force-portable = []
 branchless = []
 # Testing only: use it for every stream, also where the ordinary decoder is faster.
 branchless-always = ["branchless"]
+# Experimental: `Compressor::try_new_fast`, a faster level 1 for BGZF-sized inputs.
+fast-level1 = []
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

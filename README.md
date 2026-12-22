@@ -83,6 +83,11 @@ VCF it is 1.2–1.8 times as fast as libdeflate's level 5, at about the same siz
 can grow more: CRAM's gzip blocks from unaligned HiFi reads came out 8.8% larger than
 libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)).
 
+The feature `fast-level1` adds an experimental level for BAM, `Compressor::try_new_fast`. With
+AVX2 it was 1.4–1.6 times as fast as level 1 on BGZF blocks, with output 5–7% smaller on long
+reads and 2.6–2.8% larger on Illumina's; BCF and VCF are better served by level 1
+([results](docs/COMPRESSOR-PLAN.md#an-experimental-level-1-for-bam-fast-level1)).
+
 On x86-64, levels 6–9 allocate 448 KiB of match tables per compressor
 (previously 256 KiB). Inputs up to 65,535 bytes can overlap two chain
 searches. Longer inputs use the rolling window in the same allocation.
