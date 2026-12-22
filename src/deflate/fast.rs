@@ -58,6 +58,7 @@ const TABLE_LEN: usize = 1 << HASH_ORDER;
 /// 0.2% better on others.
 const HASH_MIX: [i16; 2] = [0x6b43, 0x3c6f];
 /// The positions the search takes at a time.
+#[cfg(target_arch = "x86_64")]
 const PASS: usize = 256;
 /// The bytes a step compares before it needs a loop.
 const COMPARED: usize = 64;

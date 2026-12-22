@@ -1,28 +1,72 @@
 # zflate
 
 A pure-Rust DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) codec, ported from
-[libdeflate](https://github.com/ebiggers/libdeflate) and tuned for genomics data: the BGZF
-blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
+[libdeflate](https://github.com/ebiggers/libdeflate) and tuned for genomics data, long reads
+first: the BGZF blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
-- **libdeflate's API**: whole buffers in, whole buffers out, no streaming. That is all BGZF
-  and CRAM need, and it spares the decoder a streaming inflater's bookkeeping.
-- **BGZF decompression** tuned for x86-64 and Apple silicon. The
-  [performance log](docs/PERFORMANCE-LOG.md#515-x86-64-bgzf-comparison-with-libdeflate-127)
-  compares seven inputs with libdeflate 1.27 on x86-64, including the cases where it wins.
-- **Compression at libdeflate's sizes**, at levels 0 to 12, with level 5 tuned for speed, and
-  on x86-64 CPUs with AVX2 [level 1 too](#levels), mostly for long reads.
+- **Faster than libdeflate on BAM**, on one core of an i5-12600K: 1.4 times at decompression, and
+  2.4 to 2.8 times at compression level 1 ([speed](#speed)).
+- **BGZF on every core**: the [`bgzf`](#bgzf-files) module reads and writes whole files, faster
+  than `bgzip`.
+- **libdeflate's API**: whole buffers in, whole buffers out, at levels 0 to 12.
 - **No C code and no dependencies.** CPU features are detected at run time.
+
+## Install
+
+zflate is a library, for Rust 1.91 or later:
+
+```sh
+cargo add zflate
+```
+
+[API documentation](https://docs.rs/zflate)
 
 ## Use
 
-Add [zflate](https://crates.io/crates/zflate) to your Rust project with Rust 1.91
-or later. It is a library. The example below runs as `src/main.rs` in a binary project.
+| You have | Use |
+|---|---|
+| A BAM, BCF or bgzipped file | [`bgzf::decompress_stream`, `bgzf::compress_stream`](#bgzf-files) |
+| BGZF blocks, and threads of your own | `bgzf::Block`, `bgzf::compress_block` |
+| A gzip member, a zlib stream or raw DEFLATE in memory | [`Decompressor`, `Compressor`](#buffers) |
 
-```sh
-cargo add zflate@1.1.0
+### BGZF files
+
+The `bgzf` module, new in 1.1.0, does what `bgzip` does, on one thread or several:
+
+```rust
+use std::{fs::File, thread::available_parallelism};
+use zflate::{CompressionLevel, bgzf};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let threads = available_parallelism()?;
+
+    let (bam, raw) = (File::open("reads.bam")?, File::create("reads.raw")?);
+    let found = bgzf::decompress_stream(bam, raw, threads)?;
+    if !found.has_eof_marker {
+        eprintln!("reads.bam may be cut off");
+    }
+
+    let (raw, bam) = (File::open("reads.raw")?, File::create("again.bam")?);
+    bgzf::compress_stream(raw, bam, CompressionLevel::default(), threads)?;
+    Ok(())
+}
 ```
 
-[API documentation](https://docs.rs/zflate/1.1.0/zflate/)
+- Any `Read` and `Write` will do, without buffers of their own, for files of any size: it takes a
+  few MB of memory for each thread. To use the data rather than store it, implement `Write`.
+- `bgzf::compress` and `bgzf::decompress` do the same in memory.
+- The number of threads does not change the output.
+- There are no indexes, seeking or records here. For those, see
+  [pasta](https://github.com/DylanCosto/pasta), which uses zflate.
+
+To try it on a file, from a copy of this repository:
+
+```sh
+cargo run --release --example bgzf -- decompress reads.bam reads.raw
+cargo run --release --example bgzf -- compress reads.raw again.bam
+```
+
+### Buffers
 
 ```rust
 use zflate::{CompressionLevel, Compressor, Decompressor, deflate_compress_bound};
@@ -30,7 +74,7 @@ use zflate::{CompressionLevel, Compressor, Decompressor, deflate_compress_bound}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = b"ACGTTGCA".repeat(1000);
 
-    let mut compressor = Compressor::new(CompressionLevel::new(5).expect("0 to 12"));
+    let mut compressor = Compressor::new(CompressionLevel::default());
     let mut compressed = vec![0; deflate_compress_bound(data.len())];
     let len = compressor.deflate_compress(&data, &mut compressed)?;
     compressed.truncate(len);
@@ -51,28 +95,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   length.
 - Keep one `Compressor` per level and one `Decompressor` per thread, and reuse them: their
   tables are allocated once. Both are `Send` and `Sync`. `try_new` returns an error rather
-  than aborting if the allocation fails.
+  than panicking if the allocation fails.
 - `Decompressor::deflate_decompress_batch` takes several independent streams, such as a
   file's BGZF blocks. On 64-bit Arm it decodes two at a time.
 
-## Features
+## Choosing a level
 
-`branchless`, on by default, decodes with a branch-free decoder on x86-64 CPUs with AVX2 and
-BMI2. On the BAM files measured it is 5–40% faster than zflate's ordinary decoder, which still
-decodes data that compresses more than 8:1, and everything on other CPUs. The results and
-errors are the same. It adds about 22 KB to each `Decompressor`. It is new in 1.1.0. To leave
-it out, set `default-features = false`:
+**The default is level 1**, for speed on long reads. Before 1.1.0, `CompressionLevel::default()` was
+level 6, as libdeflate's is. For smaller files, ask for another:
 
-```toml
-zflate = { version = "1.1", default-features = false }
+```rust
+let level = zflate::CompressionLevel::new(6).expect("0 to 12");
 ```
 
-`fast-level1`, off by default, adds `Compressor::try_new_fast`, which gives the bytes that
-level 1 gives on x86-64 CPUs with AVX2 on every CPU. Without AVX2 it is often slower than the
-level 1 those CPUs have. It is new in 1.1.0
-([results](docs/COMPRESSOR-PLAN.md#an-experimental-level-1-for-bam-fast-level1)).
+What level 1 costs in size depends on the data. In blocks of 65,280 bytes, on a CPU with AVX2:
 
-## Levels
+| Data | Level 1 against level 6 |
+|---|---:|
+| PacBio HiFi BAM | 1% smaller |
+| Nanopore BAM | 3% larger |
+| Illumina BAM | 20% larger |
+| A program file | 23% larger |
+| A list of words | 32% larger |
+| BCF | 33% larger |
+| A CSV file | 44% larger |
 
 | Level | Method | Size against libdeflate's |
 |---|---|---|
@@ -83,50 +129,109 @@ level 1 those CPUs have. It is new in 1.1.0
 | 6–9 | hash chains, lazy | within 0.05% |
 | 10–12 | near-optimal parsing | within 0.05% |
 
-On x86-64 CPUs with AVX2, level 1 has another parser for inputs up to 65,535 bytes, such as
-BGZF blocks, unless they look like BCF or VCF. On eight PacBio and Nanopore BAMs, on an
-i5-12600K, it was 1.9–2.5 times as fast as the level 1 of other CPUs and 1.04–1.45 times as
-fast as ISA-L's level 1, with smaller output than ISA-L's. ISA-L also has AVX-512 code, which
-that CPU cannot run, so the comparison says nothing about a CPU with AVX-512. On an AMD Ryzen 9
-9950X, a tester reports about 3 times the speed of libdeflate on two PacBio and Nanopore BAMs,
-with output about 3% smaller. It has costs:
+**Level 1 depends on the CPU.** On x86-64 CPUs with AVX2 it has a parser for long reads, for inputs
+up to 65,535 bytes, such as BGZF blocks, unless they look like BCF or VCF. It has costs:
 
 - The compressed bytes depend on the CPU. What they decompress to does not.
-- Illumina BAM is about 9% larger. The long-read BAMs were 6–11% smaller, except one of Nanopore
-  reads with binned qualities: 2% smaller as a whole, but 6% larger in the part timed.
+- Against the level 1 of other CPUs, long-read BAMs are 6–11% smaller, except one of Nanopore
+  reads with binned qualities: 2% smaller as a whole, but 6% larger in the part timed. Illumina
+  BAM is about 9% larger, a CSV file 7%, a program 14% and a list of words 26%. Very repetitive
+  data can grow more.
 - A compressor takes about 1.6 MB, not 1.06 MB.
 
-Level 5 searches less deeply than libdeflate's and takes no 3-byte matches: on BAM, BCF and
+**Level 5** searches less deeply than libdeflate's and takes no 3-byte matches: on BAM, BCF and
 VCF it is 1.2–1.8 times as fast as libdeflate's level 5, at about the same size. Other data
 can grow more: CRAM's gzip blocks from unaligned HiFi reads came out 8.8% larger than
 libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)).
 
-On x86-64, levels 6–9 allocate 448 KiB of match tables per compressor
-(previously 256 KiB). Inputs up to 65,535 bytes can overlap two chain
-searches. Longer inputs use the rolling window in the same allocation.
-Budget for one allocation per concurrent compressor.
+**Levels 6–9** allocate 448 KiB of match tables per compressor on x86-64.
 
 ## Speed
 
-The largest gains over libdeflate 1.26, one core, on the BGZF blocks of public genomics files
-(an Intel Xeon Gold 5418Y, and an Apple M4 Pro where noted):
+Measured in December 2026 on an Intel i5-12600K (AVX2, no AVX-512; 6 fast cores and 4 slow ones,
+16 hardware threads), on public files: Nanopore (ONT), PacBio HiFi and Illumina BAMs, a BCF, and a
+bgzipped VCF of the 1000 Genomes Project.
 
-| | Data | zflate / libdeflate |
-|---|---|---:|
-| Decompression | bgzipped VCF | 1.7–1.9× |
-| | long-read BAM, M4 Pro, two blocks at a time | up to 1.5× |
-| | long-read BAM | up to 1.26× |
-| | BCF | up to 1.24× |
-| Compression, level 1 | BCF | 2.2–2.3× |
-| Compression, level 5 | VCF | up to 1.8× |
-| | BCF | 1.7× |
+### One core
 
-[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) has every result, per file and level, including where
-zflate is slower; [`docs/PERFORMANCE-LOG.md`](docs/PERFORMANCE-LOG.md) records how they were
-measured and every change tried on the way.
+Compression at level 1, in BGZF blocks. libdeflate is 1.26 and ISA-L is 2.32.1:
 
-The x86-64 decompression rows are the ordinary decoder's; the branch-free one's are in the
-[performance log](docs/PERFORMANCE-LOG.md#518-a-branch-free-decoder-x86-64).
+| | zflate | libdeflate | ISA-L | zflate's size against libdeflate's | against ISA-L's |
+|---|---:|---:|---:|---:|---:|
+| ONT BAM | **671 MiB/s** | 237 | 518 | 8% smaller | 9% smaller |
+| HiFi BAM | **718 MiB/s** | 270 | 562 | 11% smaller | 14% smaller |
+| Illumina BAM | **940 MiB/s** | 398 | 780 | 9% larger | 1% larger |
+
+ISA-L also has AVX-512 code, which this CPU cannot run, so this says nothing about a CPU with
+AVX-512.
+
+Decompression of BGZF blocks:
+
+| | zflate | libdeflate | |
+|---|---:|---:|---:|
+| ONT BAM | **0.96 GiB/s** | 0.69 | 1.39× |
+| HiFi BAM | **1.14 GiB/s** | 0.82 | 1.39× |
+| Illumina BAM | **2.17 GiB/s** | 1.53 | 1.42× |
+| BCF | **4.39 GiB/s** | 4.07 | 1.08× |
+| Bgzipped VCF | **7.8 GiB/s** | 2.6 | 2.9× |
+
+### Whole files
+
+[`examples/bgzf.rs`](examples/bgzf.rs) against `bgzip -@` of htslib 1.24, which uses libdeflate:
+seconds for a BAM of 789 MB uncompressed (ONT) and one of 417 MB (HiFi), read from memory and
+written to `/dev/null`.
+
+| | Threads | ONT: zflate | bgzip | HiFi: zflate | bgzip |
+|---|---:|---:|---:|---:|---:|
+| Decompression | 1 | **0.83** | 1.09 | **0.38** | 0.50 |
+| | 8 | **0.13** | 0.16 | **0.060** | 0.076 |
+| | 16 | **0.10** | 0.13 | **0.048** | 0.062 |
+| Compression, level 1 | 1 | **1.26** | 3.39 | **0.63** | 1.57 |
+| | 8 | **0.22** | 0.52 | **0.11** | 0.25 |
+| | 16 | **0.18** | 0.42 | **0.09** | 0.20 |
+
+The level 1 files were 8% (ONT) and 10% (HiFi) smaller than bgzip's. A disk slower than the
+decompression makes both take as long as the disk does.
+
+### Other CPUs
+
+- On an AMD Ryzen 9 9950X, a tester reports level 1 at about 3 times the speed of libdeflate on
+  two PacBio and Nanopore BAMs, with output about 3% smaller, and decompression at about 1.4
+  times.
+- On an Intel Xeon Gold 5418Y and an Apple M4 Pro, see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md),
+  which has every file and level, including where zflate is slower. Most of it is older than the
+  branch-free decoder and the new level 1. On the M4 Pro, long-read BAMs decompress up to 1.5
+  times as fast as with libdeflate, two blocks at a time.
+- [`docs/PERFORMANCE-LOG.md`](docs/PERFORMANCE-LOG.md) records how everything was measured, and
+  every change tried on the way.
+
+### Measure it yourself
+
+```sh
+# Decompression against libdeflate, on one core.
+cargo run --release --example compare -- reads.bam
+# Level 1 against libdeflate, on one core.
+cargo run --release --example compress -- compare reads.bam 1
+```
+
+[`benches/isal`](benches/isal/README.md) compares level 1 with ISA-L.
+
+## Features
+
+`branchless`, on by default, decodes with a branch-free decoder on x86-64 CPUs with AVX2 and
+BMI2. On the BAM files measured it is 5–40% faster than zflate's ordinary decoder, which still
+decodes data that compresses more than 8:1, and everything on other CPUs. The results and
+errors are the same. It adds about 22 KB to each `Decompressor`. To leave it out, set
+`default-features = false`:
+
+```toml
+zflate = { version = "1.1", default-features = false }
+```
+
+`fast-level1`, off by default, adds `Compressor::try_new_fast`, which gives the bytes that
+level 1 gives on x86-64 CPUs with AVX2 on every CPU. Without AVX2 it is often slower than the
+level 1 those CPUs have
+([results](docs/COMPRESSOR-PLAN.md#an-experimental-level-1-for-bam-fast-level1)).
 
 ## Safety and testing
 

@@ -20,6 +20,8 @@ jobs:
   check:
     name: fmt, clippy, docs, tests (x86-64)
     runs-on: ubuntu-24.04
+    # Some tests are for hangs.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Pinned so that new lints in a later toolchain do not fail unrelated changes.
@@ -49,6 +51,7 @@ jobs:
   msrv:
     name: clippy and tests on the minimum supported Rust (1.91.0)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -72,6 +75,7 @@ jobs:
           - name: Linux (aarch64)
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master

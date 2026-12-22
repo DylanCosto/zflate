@@ -2,7 +2,7 @@
 //!
 //! The API follows libdeflate's: whole buffers in, whole buffers out, no streaming. That is what
 //! lets libdeflate skip the bookkeeping a streaming inflater needs, and it is all BGZF and CRAM
-//! need.
+//! need. [`bgzf`] adds BGZF's blocks to it, and threads to work on many at once.
 //!
 //! # Features
 //!
@@ -15,6 +15,7 @@
 
 mod adler32;
 mod alloc;
+pub mod bgzf;
 mod crc32;
 mod deflate;
 mod inflate;
@@ -377,8 +378,9 @@ impl Decompressor {
 /// 65,535 bytes that do not look like BCF or VCF, so **the compressed bytes differ between
 /// CPUs**; what they decompress to does not. On long reads that is 1.9 to 2.5 times as fast, and
 /// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and parts of a file of
-/// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). A compressor
-/// then takes about 1.6 MB, and 1.06 MB elsewhere.
+/// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). Data that is
+/// not BAM can grow more: a CSV file by 7%, a program by 14% and a word list by 26%, and very
+/// repetitive data more than that. A compressor then takes about 1.6 MB, and 1.06 MB elsewhere.
 /// Elsewhere, and for other inputs, level 1 is as libdeflate's.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CompressionLevel(u8);
@@ -388,8 +390,11 @@ impl CompressionLevel {
     pub const NONE: Self = Self(0);
     /// The fastest compression.
     pub const FASTEST: Self = Self(1);
-    /// libdeflate's (and zlib's) default.
-    pub const DEFAULT: Self = Self(6);
+    /// The default: level 1, for speed on long reads. It was level 6, as libdeflate's and zlib's
+    /// is, before zflate 1.1.0. Level 6 suits files that are kept rather than passed on: next to
+    /// it, level 1's long-read BAMs were 1% smaller to 3% larger, but Illumina BAM 20% larger,
+    /// BCF 33% and a CSV file 44%.
+    pub const DEFAULT: Self = Self::FASTEST;
     /// The most compression.
     pub const BEST: Self = Self(12);
 
@@ -404,6 +409,7 @@ impl CompressionLevel {
     }
 }
 
+/// [`CompressionLevel::DEFAULT`], which is level 1.
 impl Default for CompressionLevel {
     fn default() -> Self {
         Self::DEFAULT
