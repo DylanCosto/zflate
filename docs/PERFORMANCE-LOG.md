@@ -1076,8 +1076,33 @@ so mispredicted branches were not what kept two lanes from paying here (§5.6, �
 Reading the code lengths and building tables take 23–29% of the time on the HiFi and ONT
 tuning files.
 
-**Not done.** It has not been timed on AMD or server CPUs, nor run under AddressSanitizer or
-Miri. The differential, damaged-stream and guard-page tests pass with it.
+**Validation** (2026-12-21, `ac98d67`). A copy of the crate counted the streams that this
+decoder was given and those that it decoded itself, since the ordinary decoder takes over the
+rest without a trace.
+
+- **AddressSanitizer** (nightly 2026-12-21, `-Zsanitizer=address -Zbuild-std`,
+  `detect_odr_violation=0` as in §3.5): the whole suite with `branchless-always`, with
+  `branchless` and with neither, on 4 MB windows of eight corpus files: no errors. The
+  longest run, with `branchless-always`, 4,000 damage trials per stream, 2,000 guard-page
+  trials and 200 trials per vector, gave it 8.6 million streams, of which it decoded 3.4
+  million. The rest are nearly all damaged streams or short output buffers. A separate
+  control program that reads one byte past a buffer was caught.
+- **Miri** (same nightly, Stacked Borrows): `tests/vectors.rs` with `branchless-always`, and
+  AVX2 and BMI2 enabled at compile time, so that it runs this decoder and not the portable
+  code: 11,377 streams, 5,316 decoded by it, no undefined behaviour (54 minutes, the four
+  tests in parallel).
+- **Whole BAMs** (`examples/validate.rs` with `branchless-always`), every block checked
+  against its CRC32 and length. No failure, and no block was left to the ordinary decoder:
+
+| File | Blocks | Compressed → inflated |
+|---|---:|---:|
+| ONT HG003, whole genome | 5,135,517 | 110.11 → 259.64 GB |
+| ONT, two files | 27,514 | 0.62 → 1.58 GB |
+| HiFi, four files | 232,534 | 3.07 → 12.06 GB |
+| Illumina, one file | 13,500 | 0.15 → 0.88 GB |
+
+**Not done.** It has not been timed on AMD or server CPUs, checked on a whole Illumina genome,
+or run with the fuzz targets.
 
 ## 6. Where zflate's lead comes from, and its limits
 
