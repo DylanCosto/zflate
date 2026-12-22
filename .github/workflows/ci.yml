@@ -38,8 +38,8 @@ jobs:
       - run: cargo test --release --locked
       # The portable code, which a CPU with BMI2 and the SIMD extensions never dispatches to.
       - run: cargo test --release --locked --features force-portable
-      # The experimental decoder: as it would be used, and for every stream.
-      - run: cargo test --release --locked --features branchless
+      # The ordinary decoder alone, and the branch-free one for every stream.
+      - run: cargo test --release --locked --no-default-features
       - run: cargo test --locked --features branchless-always
 
   msrv:

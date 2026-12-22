@@ -1,4 +1,4 @@
-//! An experimental x86-64 decoder whose common table entries are all applied by the same
+//! An x86-64 decoder whose common table entries are all applied by the same
 //! instructions: store two bytes, then copy 32. A literal entry copies nothing it keeps, and
 //! a short match stores nothing it keeps, so no branch tells the two apart.
 //!

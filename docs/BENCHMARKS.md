@@ -26,6 +26,10 @@ take BGZF files as arguments, or from `ZFLATE_CORPUS`.
 
 ## Decompression
 
+The x86-64 figures here are the ordinary decoder's, from before the branch-free one became the
+default. That one's are in the performance log (§5.18): on the same Xeon, 107–140% of the
+ordinary decoder's speed on the eight BAM, BCF and VCF windows compared there.
+
 ### x86-64, every corpus file
 
 Layout-robust, 48 MB windows of whole blocks (from the performance log, §3.1). A later
