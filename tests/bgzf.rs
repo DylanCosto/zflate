@@ -1,13 +1,20 @@
-//! BGZF: round trips on any number of threads, blocks that libdeflate reads as gzip, a file
-//! taken in parts, and damaged and cut-off files, which must be told apart.
+//! BGZF: round trips on any number of threads, in memory and from a reader to a writer, blocks
+//! that libdeflate reads as gzip, damaged and cut-off files, which must be told apart, and
+//! readers and writers that are slow, fail or panic.
 
-use std::num::NonZero;
+use std::{
+    io::{self, Read, Write},
+    num::NonZero,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use zflate::{
     CompressionError, CompressionLevel, Compressor, DecompressionError, Decompressor,
     bgzf::{
-        Block, EOF_MARKER, MAX_BLOCK_DATA, MAX_BLOCK_SIZE, ParallelCompressor,
-        ParallelDecompressor, compress, compress_block, decompress,
+        Block, Decompressed, EOF_MARKER, MAX_BLOCK_DATA, MAX_BLOCK_SIZE, compress, compress_block,
+        compress_stream, decompress, decompress_stream,
     },
 };
 
@@ -43,6 +50,15 @@ impl Rng {
     }
 }
 
+const LEVEL_1: CompressionLevel = CompressionLevel::FASTEST;
+
+/// A file decompressed as a stream: what came out, and what was returned.
+fn stream(file: &[u8], n: usize) -> (Vec<u8>, io::Result<Decompressed>) {
+    let mut out = Vec::new();
+    let result = decompress_stream(file, &mut out, threads(n));
+    (out, result)
+}
+
 /// The file's blocks, which must be all of it.
 fn blocks(mut file: &[u8]) -> Vec<(Block<'_>, &[u8])> {
     let mut out = Vec::new();
@@ -71,7 +87,7 @@ fn libdeflate(file: &[u8]) -> Result<Vec<u8>, libdeflater::DecompressionError> {
 #[test]
 fn round_trips_do_not_depend_on_threads() {
     let mut rng = Rng(1);
-    let batch = 8 * MAX_BLOCK_DATA;
+    let batch = 4 * MAX_BLOCK_DATA;
     for len in [
         0,
         1,
@@ -94,6 +110,15 @@ fn round_trips_do_not_depend_on_threads() {
                     assert!(compress(&data, level, threads(n)) == file, "{n} threads");
                     let out = decompress(&file, threads(n));
                     assert!(out.as_ref() == Ok(&data), "{len} bytes, {n} threads");
+
+                    let mut streamed = Vec::new();
+                    let size = compress_stream(&data[..], &mut streamed, level, threads(n));
+                    assert_eq!(size.expect("no error"), file.len() as u64);
+                    assert!(streamed == file, "{len} bytes, {n} threads, a stream");
+                    let (out, found) = stream(&file, n);
+                    assert!(out == data, "{len} bytes, {n} threads, a stream");
+                    let found = found.expect("no error");
+                    assert_eq!((found.len, found.has_eof_marker), (len as u64, true));
                 }
             }
         }
@@ -103,9 +128,10 @@ fn round_trips_do_not_depend_on_threads() {
 #[test]
 fn any_number_of_threads_will_do() {
     let data = Rng(7).bases(300_000);
-    let file = compress(&data, CompressionLevel::FASTEST, threads(1));
+    let file = compress(&data, LEVEL_1, threads(1));
     let max = NonZero::<usize>::MAX;
-    assert!(compress(&data, CompressionLevel::FASTEST, max) == file);
+    assert!(compress(&data, LEVEL_1, max) == file);
+    assert!(stream(&file, usize::MAX).0 == data);
     assert!(decompress(&file, max) == Ok(data));
 }
 
@@ -146,7 +172,7 @@ fn every_level_fits_a_block() {
 
 #[test]
 fn a_block_holds_64_kib_if_it_compresses() {
-    let mut compressor = Compressor::new(CompressionLevel::FASTEST);
+    let mut compressor = Compressor::new(LEVEL_1);
     // More room than a block can use.
     let mut out = vec![0; 2 * MAX_BLOCK_SIZE];
     let full = vec![b'A'; MAX_BLOCK_SIZE];
@@ -170,74 +196,230 @@ fn a_block_holds_64_kib_if_it_compresses() {
 }
 
 #[test]
-fn parts_give_the_same_file_and_data() {
-    let data = Rng(4).bases(3_000_000);
-    let level = CompressionLevel::FASTEST;
-    let whole = compress(&data, level, threads(3));
-
-    let mut compressor = ParallelCompressor::new(level, threads(3));
-    let mut decompressor = ParallelDecompressor::new(threads(3));
-    // The buffer is reused, and shrinks and grows: nothing of an earlier part may be left in it.
-    let mut out = vec![0xaa; 100];
-    let mut file = Vec::new();
-    for part in data.chunks(11 * MAX_BLOCK_DATA) {
-        compressor.compress(part, &mut out);
-        file.extend_from_slice(&out);
-    }
-    file.extend_from_slice(&EOF_MARKER);
-    assert!(file == whole);
-
-    for part in [1000, 65_536, 700_001] {
-        let (mut input, mut all) = (Vec::new(), Vec::new());
-        for bytes in file.chunks(part) {
-            input.extend_from_slice(bytes);
-            let used = decompressor
-                .decompress(&input, &mut out)
-                .expect("whole blocks");
-            all.extend_from_slice(&out);
-            input.drain(..used);
-        }
-        assert_eq!(input, b"");
-        assert!(all == data, "parts of {part}");
-    }
-    assert_eq!(decompressor.decompress(b"", &mut out), Ok(0));
-    assert_eq!(out, b"");
-
-    // It is as good as new after a damaged part.
-    let bad = changed(&file, |f| f[1000] ^= 1);
-    assert_eq!(decompressor.decompress(&bad, &mut out), Err(BAD));
-    assert_eq!(decompressor.decompress(&file, &mut out), Ok(file.len()));
-    assert!(out == data);
-}
-
-#[test]
 fn a_cut_off_file_is_not_a_damaged_one() {
     let data = Rng(5).bases(100_000);
-    let file = compress(&data, CompressionLevel::FASTEST, threads(1));
+    let file = compress(&data, LEVEL_1, threads(1));
     let mut ends = vec![0];
     for (block, _) in blocks(&file) {
         ends.push(ends[ends.len() - 1] + block.size());
     }
-    let mut out = Vec::new();
-    let mut decompressor = ParallelDecompressor::new(threads(2));
     // Every length near a block's start or end, and some between.
     for len in (0..file.len())
         .filter(|len| len % 997 == 0 || ends.iter().any(|end| len.abs_diff(*end) < 40))
     {
-        let whole = ends.iter().rfind(|&&end| end <= len).copied().expect("0");
-        assert_eq!(
-            decompressor.decompress(&file[..len], &mut out),
-            Ok(whole),
-            "{len}"
-        );
-        assert!(data.starts_with(&out));
-        let expected = if whole == len {
-            Ok(out.clone())
-        } else {
-            Err(BAD)
-        };
-        assert!(decompress(&file[..len], threads(2)) == expected, "{len}");
+        let whole = ends.contains(&len);
+        let out = decompress(&file[..len], threads(2));
+        assert_eq!(out.is_ok(), whole, "{len}");
+        let (streamed, found) = stream(&file[..len], 2);
+        assert!(data.starts_with(&streamed), "{len}");
+        match found {
+            Ok(found) => {
+                assert!(whole && !found.has_eof_marker, "{len}");
+                assert!(out == Ok(streamed), "{len}");
+            }
+            Err(error) => {
+                assert!(!whole, "{len}");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{len}");
+            }
+        }
+        // One block alone.
+        let first = Block::split_from(&file[..len]).expect("no damage");
+        assert_eq!(first.is_some(), len >= ends[1], "{len}");
     }
+}
+
+/// The part of `out` that must have been written before an error at `at` in the data.
+fn is_what_came_before(out: &[u8], data: &[u8], at: usize) -> bool {
+    data.starts_with(out) && out.len() <= at && at - out.len() <= 8 * MAX_BLOCK_SIZE
+}
+
+#[test]
+fn a_stream_stops_at_damage() {
+    let data = Rng(8).bases(6_000_000);
+    let file = compress(&data, LEVEL_1, threads(4));
+    let (mut at, mut start) = (0, 0);
+    for (i, (block, bytes)) in blocks(&file).into_iter().enumerate() {
+        // In the data, found by the CRC32 or the decoder; and in the header, found when reading.
+        for (offset, step) in [(bytes.len() / 2, 9), (0, 7)] {
+            if i % step == 0 {
+                let bad = changed(&file, |f| f[at + offset] ^= 1);
+                for n in [1, 5] {
+                    let (out, found) = stream(&bad, n);
+                    let error = found.expect_err("damage");
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    let inner = error.get_ref().and_then(|e| e.downcast_ref());
+                    assert_eq!(inner, Some(&BAD));
+                    assert!(is_what_came_before(&out, &data, start), "block {i}");
+                }
+            }
+        }
+        at += block.size();
+        start += block.data_len();
+    }
+}
+
+/// Reads a few bytes at a time, with interruptions, and then `end`.
+struct Drip<'a> {
+    data: &'a [u8],
+    calls: usize,
+    end: fn() -> io::Result<usize>,
+}
+
+impl Read for Drip<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.calls.is_multiple_of(5) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.data.is_empty() {
+            return (self.end)();
+        }
+        let n = out.len().min(self.calls * 37 % 3001);
+        self.data.read(&mut out[..n.max(1)])
+    }
+}
+
+/// Takes `room` bytes, a few at a time, and then does `full`.
+struct Small {
+    data: Vec<u8>,
+    room: usize,
+    full: fn() -> io::Result<usize>,
+}
+
+impl Write for Small {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(self.room - self.data.len()).min(5003);
+        if n == 0 {
+            return (self.full)();
+        }
+        self.data.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn readers_and_writers_may_be_slow_and_may_fail() {
+    let data = Rng(9).bases(3_000_000);
+    let file = compress(&data, LEVEL_1, threads(4));
+    let broken = || Err(io::ErrorKind::ConnectionReset.into());
+    let drip = |data, end| Drip {
+        data,
+        calls: 0,
+        end,
+    };
+    for n in [1, 2, 6] {
+        let n = threads(n);
+        let mut out = Vec::new();
+        decompress_stream(drip(&file, || Ok(0)), &mut out, n).expect("no error");
+        assert!(out == data);
+        out.clear();
+        compress_stream(drip(&data, || Ok(0)), &mut out, LEVEL_1, n).expect("no error");
+        assert!(out == file);
+
+        // Fails when all has been read but the end of the file.
+        out.clear();
+        let error = decompress_stream(drip(&file, broken), &mut out, n).expect_err("fails");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(is_what_came_before(&out, &data, data.len()));
+        out.clear();
+        let error = compress_stream(drip(&data, broken), &mut out, LEVEL_1, n).expect_err("fails");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(file.starts_with(&out) && out.len() > file.len() / 2);
+
+        for room in [0, 1_000_000, data.len() - 1] {
+            let mut to = Small {
+                data: Vec::new(),
+                room,
+                full: || Err(io::ErrorKind::StorageFull.into()),
+            };
+            let error = decompress_stream(&file[..], &mut to, n).expect_err("fails");
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            assert!(to.data == data[..room]);
+        }
+        // Room for all but the end marker, which is written last.
+        let mut to = Small {
+            data: Vec::new(),
+            room: file.len() - 1,
+            full: || Ok(0),
+        };
+        let error = compress_stream(&data[..], &mut to, LEVEL_1, n).expect_err("fails");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+}
+
+/// A panic comes out of the call, rather than leaving the other threads waiting.
+#[test]
+fn a_panic_is_passed_on() {
+    let data = Rng(10).bases(6_000_000);
+    let file = compress(&data, LEVEL_1, threads(4));
+    for n in [1, 2, 6] {
+        for room in [0, 2_000_000] {
+            let to = Small {
+                data: Vec::new(),
+                room,
+                full: || panic!("the writer's"),
+            };
+            let call = AssertUnwindSafe(|| decompress_stream(&file[..], to, threads(n)));
+            assert!(catch_unwind(call).is_err());
+
+            let from = Drip {
+                data: &file[..room / 2],
+                calls: 0,
+                end: || panic!("the reader's"),
+            };
+            let call = AssertUnwindSafe(|| decompress_stream(from, io::sink(), threads(n)));
+            assert!(catch_unwind(call).is_err());
+        }
+    }
+}
+
+/// What is read but not written is in memory, so there must not be much of it.
+#[test]
+fn a_slow_writer_holds_up_the_reader() {
+    struct Counted<'a>(&'a [u8], &'a AtomicUsize);
+    impl Read for Counted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(out)?;
+            self.1.fetch_add(n, Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+    struct Slow<'a> {
+        read: &'a AtomicUsize,
+        written: usize,
+        most: usize,
+    }
+    impl Write for Slow<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(1));
+            let ahead = self
+                .read
+                .load(Ordering::SeqCst)
+                .saturating_sub(self.written);
+            self.most = self.most.max(ahead);
+            self.written += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    // Stored, so that as much is written as is read.
+    let data = vec![0; 40_000_000];
+    let read = AtomicUsize::new(0);
+    let mut to = Slow {
+        read: &read,
+        written: 0,
+        most: 0,
+    };
+    let from = Counted(&data, &read);
+    compress_stream(from, &mut to, CompressionLevel::NONE, threads(4)).expect("no error");
+    // 4 batches for each thread, and a little for the blocks' headers.
+    assert!(to.most <= 17 * 4 * MAX_BLOCK_DATA, "{} bytes", to.most);
 }
 
 /// `block` with `change` made to it.
@@ -250,7 +432,7 @@ fn changed(block: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 #[test]
 fn what_is_not_bgzf_is_refused() {
     let mut out = vec![0; MAX_BLOCK_SIZE];
-    let mut compressor = Compressor::new(CompressionLevel::FASTEST);
+    let mut compressor = Compressor::new(LEVEL_1);
     let gzip = compressor.gzip_compress(b"ACGT", &mut out).expect("fits");
     // An ordinary gzip file, and a BAM that is not compressed.
     assert_eq!(Block::split_from(&out[..gzip]).unwrap_err(), BAD);
@@ -287,7 +469,7 @@ fn what_is_not_bgzf_is_refused() {
 #[test]
 fn other_extra_subfields_are_skipped() {
     let mut out = vec![0; MAX_BLOCK_SIZE];
-    let mut compressor = Compressor::new(CompressionLevel::FASTEST);
+    let mut compressor = Compressor::new(LEVEL_1);
     let size = compress_block(&mut compressor, b"ACGT", &mut out).expect("fits");
     for (at, subfield) in [
         (12, &b"XY\x03\x00abc"[..]),
@@ -306,7 +488,7 @@ fn other_extra_subfields_are_skipped() {
 
 #[test]
 fn a_short_buffer_is_not_damage() {
-    let file = compress(b"ACGT", CompressionLevel::FASTEST, threads(1));
+    let file = compress(b"ACGT", LEVEL_1, threads(1));
     let block = Block::split_from(&file).expect("a block").expect("whole");
     let mut decompressor = Decompressor::new();
     assert_eq!(
@@ -324,7 +506,7 @@ fn a_short_buffer_is_not_damage() {
 fn damage_is_found() {
     let mut rng = Rng(6);
     let data = rng.bases(20 * MAX_BLOCK_DATA);
-    let file = compress(&data, CompressionLevel::FASTEST, threads(4));
+    let file = compress(&data, LEVEL_1, threads(4));
     let block = blocks(&file)[0].0.size();
     let mut refused = 0;
     for i in 0..400 {
@@ -338,6 +520,9 @@ fn damage_is_found() {
         let bad = changed(&file, |f| f[at] ^= 1 << rng.below(8));
         let one = decompress(&bad, threads(1));
         assert!(decompress(&bad, threads(4)) == one, "byte {at}");
+        let (streamed, found) = stream(&bad, 4);
+        assert_eq!(found.is_ok(), one.is_ok(), "byte {at}");
+        assert!(data.starts_with(&streamed), "byte {at}: wrong data");
         match one {
             Ok(out) => {
                 assert!(out == data, "byte {at}: wrong data");
@@ -353,24 +538,46 @@ fn damage_is_found() {
 /// The files of `ZFLATE_CORPUS`, as in the other tests: up to 64 MB of each.
 #[test]
 fn real_files() {
-    use std::io::Read;
-
     let corpus = std::env::var("ZFLATE_CORPUS").unwrap_or_default();
     for path in corpus.split(':').filter(|p| !p.is_empty()) {
         let mut bytes = Vec::new();
         std::fs::File::open(path)
             .and_then(|f| f.take(64 << 20).read_to_end(&mut bytes))
             .unwrap_or_else(|e| panic!("{path}: {e}"));
-        let mut data = Vec::new();
-        let used = ParallelDecompressor::new(threads(8))
-            .decompress(&bytes, &mut data)
-            .expect(path);
-        assert!(libdeflate(&bytes[..used]).as_ref() == Ok(&data), "{path}");
-        let file = compress(&data, CompressionLevel::FASTEST, threads(8));
+        let mut used = 0;
+        while let Some(block) = Block::split_from(&bytes[used..]).expect(path) {
+            used += block.size();
+        }
+        bytes.truncate(used);
+        let data = decompress(&bytes, threads(8)).expect(path);
+        assert!(libdeflate(&bytes).as_ref() == Ok(&data), "{path}");
+        assert!(stream(&bytes, 8).0 == data, "{path}");
+        let file = compress(&data, LEVEL_1, threads(8));
         assert!(libdeflate(&file).as_ref() == Ok(&data), "{path}");
-        assert!(
-            decompress(&file, threads(8)).as_ref() == Ok(&data),
-            "{path}"
-        );
+        assert!(stream(&file, 8).0 == data, "{path}");
     }
+}
+
+/// 64 KB of file can hold more than 40 MB of data: it comes out in parts as others do.
+#[test]
+fn data_that_compresses_well_comes_in_small_parts() {
+    struct Parts(usize, usize);
+    impl Write for Parts {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            assert_eq!(data.iter().position(|&b| b != 0), None);
+            self.0 += data.len();
+            self.1 = self.1.max(data.len());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let data = vec![0; 40_000_000];
+    let file = compress(&data, CompressionLevel::DEFAULT, threads(4));
+    assert!(file.len() < 1 << 16, "{} bytes", file.len());
+    let mut parts = Parts(0, 0);
+    decompress_stream(&file[..], &mut parts, threads(4)).expect("no error");
+    assert_eq!(parts.0, data.len());
+    assert!(parts.1 <= 8 * MAX_BLOCK_SIZE, "{} bytes", parts.1);
 }

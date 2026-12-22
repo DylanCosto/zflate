@@ -3,18 +3,36 @@
 //! A BGZF file is a run of gzip members of at most 64 KiB, each of which records its own length,
 //! so that they can be found, and then compressed or decompressed, independently.
 //!
+//! - [`compress_stream`] and [`decompress_stream`] take a file of any size, from a reader to a
+//!   writer. They are the fastest: their buffers stay in the CPU's cache.
 //! - [`compress`] and [`decompress`] take a whole file in memory.
-//! - [`ParallelCompressor`] and [`ParallelDecompressor`] take one a part at a time, for files
-//!   that do not fit in memory.
 //! - [`compress_block`] and [`Block`] take one block, for callers with their own threads.
 //!
-//! The threads are the standard library's, started for each call and joined before it returns. A
-//! call never uses more than it has work for, and the output does not depend on how many there
-//! are.
+//! The threads are the standard library's, started for each call and joined before it returns.
+//! The output does not depend on how many there are.
 //!
-//! There are no readers, writers, indexes or virtual offsets here.
+//! There are no indexes, virtual offsets or seeking here.
 //!
 //! # Examples
+//!
+//! ```no_run
+//! use std::{fs::File, thread::available_parallelism};
+//! use zflate::{CompressionLevel, bgzf};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let threads = available_parallelism()?;
+//! let (bam, raw) = (File::open("reads.bam")?, File::create("reads.raw")?);
+//! let found = bgzf::decompress_stream(bam, raw, threads)?;
+//! if !found.has_eof_marker {
+//!     eprintln!("reads.bam may be cut off");
+//! }
+//! let (raw, bam) = (File::open("reads.raw")?, File::create("again.bam")?);
+//! bgzf::compress_stream(raw, bam, CompressionLevel::FASTEST, threads)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! In memory:
 //!
 //! ```
 //! use std::thread::available_parallelism;
@@ -28,43 +46,12 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! Decompressing a file of any size, a part at a time:
-//!
-//! ```
-//! use std::io::{self, Read, Write};
-//! use std::num::NonZero;
-//! use zflate::bgzf::ParallelDecompressor;
-//!
-//! fn decompress(mut from: impl Read, mut to: impl Write, threads: NonZero<usize>) -> io::Result<()> {
-//!     const PART: u64 = 16 << 20;
-//!     let mut decompressor = ParallelDecompressor::new(threads);
-//!     let (mut input, mut output) = (Vec::new(), Vec::new());
-//!     loop {
-//!         let read = from.by_ref().take(PART).read_to_end(&mut input)?;
-//!         if read == 0 {
-//!             break;
-//!         }
-//!         let used = decompressor.decompress(&input, &mut output).map_err(io::Error::other)?;
-//!         to.write_all(&output)?;
-//!         // The start of a block whose end is not read yet.
-//!         input.drain(..used);
-//!     }
-//!     if input.is_empty() { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
-//! }
-//! # let data = vec![b'A'; 1_000_000];
-//! # let one = NonZero::<usize>::MIN;
-//! # let file = zflate::bgzf::compress(&data, zflate::CompressionLevel::FASTEST, one);
-//! # let mut out = Vec::new();
-//! # decompress(&file[..], &mut out, one).unwrap();
-//! # assert_eq!(out, data);
-//! # assert!(decompress(&file[..file.len() - 1], &mut out, one).is_err());
-//! ```
 
 #![forbid(unsafe_code)]
 
+mod stream;
+
 use std::{
-    fmt,
     num::NonZero,
     sync::{
         Mutex,
@@ -72,6 +59,8 @@ use std::{
     },
     thread,
 };
+
+pub use stream::{Decompressed, compress_stream, decompress_stream};
 
 use crate::{
     CompressionError, CompressionLevel, Compressor, DecompressionError, Decompressor, crc32,
@@ -104,7 +93,7 @@ const MAX_EXPANSION: usize = 258 * 4;
 
 /// How many blocks a thread takes at a time: enough that taking them costs nothing, and few
 /// enough that the threads finish together.
-const BATCH: usize = 8;
+const BATCH: usize = 4;
 
 /// One BGZF block, found but not decompressed.
 #[derive(Clone, Copy, Debug)]
@@ -251,20 +240,63 @@ pub fn compress_block(
 /// Compresses `data` to a whole BGZF file on up to `threads` threads.
 ///
 /// Its blocks hold [`MAX_BLOCK_DATA`] bytes each, but for the last, and the [`EOF_MARKER`]
-/// follows them. To compress a file a part at a time, see [`ParallelCompressor`].
+/// follows them. For a file that does not fit in memory, see [`compress_stream`].
 ///
 /// # Panics
 ///
 /// If the compressors cannot be allocated.
 pub fn compress(data: &[u8], level: CompressionLevel, threads: NonZero<usize>) -> Vec<u8> {
-    let mut out = Vec::new();
-    ParallelCompressor::new(level, threads).compress_into(data, &mut out, &EOF_MARKER);
-    out
+    // Each batch goes to a buffer of its own, as where it belongs in the file depends on the
+    // size of those before it.
+    let mut batches: Vec<(&[u8], Vec<u8>)> = data
+        .chunks(BATCH * MAX_BLOCK_DATA)
+        .map(|data| (data, Vec::new()))
+        .collect();
+    for_each(
+        batches.iter_mut(),
+        threads,
+        || (Compressor::new(level), vec![0; BATCH * MAX_BLOCK_SIZE]),
+        |(compressor, room), (data, blocks)| {
+            let len = compress_batch(compressor, data, room);
+            // Only as long as they are, for memory that is written once and not cleared.
+            *blocks = room[..len].to_vec();
+        },
+    );
+
+    let len: usize = batches.iter().map(|(_, blocks)| blocks.len()).sum();
+    // Cleared by the system, a page at a time as the threads write to it, not here.
+    let mut file = vec![0; len + EOF_MARKER.len()];
+    let mut rest = &mut file[..];
+    let mut copies = Vec::with_capacity(batches.len());
+    for (_, blocks) in batches {
+        let out = rest.split_off_mut(..blocks.len()).expect("the sum");
+        copies.push((blocks, out));
+    }
+    rest.copy_from_slice(&EOF_MARKER);
+    // By value, so that each buffer is freed once it is copied.
+    for_each(
+        copies.into_iter(),
+        threads,
+        || (),
+        |(), (blocks, out)| out.copy_from_slice(&blocks),
+    );
+    file
+}
+
+/// Compresses at most [`BATCH`] blocks' data into `out`, which has [`MAX_BLOCK_SIZE`] bytes for
+/// each, and returns the blocks' length.
+fn compress_batch(compressor: &mut Compressor, data: &[u8], out: &mut [u8]) -> usize {
+    let mut len = 0;
+    for data in data.chunks(MAX_BLOCK_DATA) {
+        len += compress_block(compressor, data, &mut out[len..])
+            .expect("0xff00 bytes fit in a block, and each block has 64 KiB");
+    }
+    len
 }
 
 /// Decompresses a whole BGZF file, or any run of whole blocks, on up to `threads` threads.
 ///
-/// To decompress a file a part at a time, see [`ParallelDecompressor`].
+/// For a file that does not fit in memory, see [`decompress_stream`].
 ///
 /// A file cut off between two blocks decompresses to what is left of it: whether `file` ends
 /// with the [`EOF_MARKER`] tells, and is for the caller to check.
@@ -278,183 +310,46 @@ pub fn compress(data: &[u8], level: CompressionLevel, threads: NonZero<usize>) -
 ///
 /// If the decompressors cannot be allocated.
 pub fn decompress(file: &[u8], threads: NonZero<usize>) -> Result<Vec<u8>, DecompressionError> {
-    let mut out = Vec::new();
-    if ParallelDecompressor::new(threads).decompress(file, &mut out)? == file.len() {
-        Ok(out)
-    } else {
-        Err(DecompressionError::BadData)
+    let (blocks, used) = whole_blocks(file, usize::MAX)?;
+    if used < file.len() {
+        return Err(DecompressionError::BadData);
     }
+    // Cleared by the system, a page at a time as the threads write to it, not here.
+    let mut data = vec![0; blocks.iter().map(Block::data_len).sum()];
+    let mut rest = &mut data[..];
+    let mut outs = Vec::with_capacity(blocks.len());
+    for block in &blocks {
+        outs.push(rest.split_off_mut(..block.data_len).expect("the sum"));
+    }
+    let failed = AtomicBool::new(false);
+    for_each(
+        blocks.chunks(BATCH).zip(outs.chunks_mut(BATCH)),
+        threads,
+        Decompressor::new,
+        |decompressor, (blocks, outs)| {
+            if !failed.load(Ordering::Relaxed) && !decompress_batch(decompressor, blocks, outs) {
+                failed.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    if failed.into_inner() {
+        return Err(DecompressionError::BadData);
+    }
+    Ok(data)
 }
 
-/// Compresses a file to BGZF a part at a time, each on several threads.
-///
-/// It keeps a compressor for each thread, made when first needed, but not the threads: there are
-/// none between calls. Parts of 16 MiB or more keep them busy.
-pub struct ParallelCompressor {
-    level: CompressionLevel,
-    threads: NonZero<usize>,
-    /// Each thread's compressor, and room for a batch of blocks.
-    states: Vec<Option<(Compressor, Vec<u8>)>>,
-}
-
-impl ParallelCompressor {
-    /// Creates one that uses up to `threads` threads, the caller's among them.
-    pub fn new(level: CompressionLevel, threads: NonZero<usize>) -> Self {
-        Self {
-            level,
-            threads,
-            states: Vec::new(),
-        }
+/// The whole blocks at the start of `bytes`, but at most `most`, and their length. A block that is
+/// cut off may follow them.
+fn whole_blocks(bytes: &[u8], most: usize) -> Result<(Vec<Block<'_>>, usize), DecompressionError> {
+    let mut blocks = Vec::new();
+    let mut used = 0;
+    while blocks.len() < most
+        && let Some(block) = Block::split_from(&bytes[used..])?
+    {
+        used += block.size;
+        blocks.push(block);
     }
-
-    /// Compresses `data`, the file's next part, to BGZF blocks, which replace what is in `out`.
-    ///
-    /// The [`EOF_MARKER`] is left to the caller, to write after the last part.
-    ///
-    /// The last block holds what is left of `data`. If each part but the last is a multiple of
-    /// [`MAX_BLOCK_DATA`] bytes, the file is the same as [`compress`] gives.
-    ///
-    /// # Panics
-    ///
-    /// If the compressors cannot be allocated.
-    pub fn compress(&mut self, data: &[u8], out: &mut Vec<u8>) {
-        self.compress_into(data, out, &[]);
-    }
-
-    /// Replaces `out` with the blocks of `data` and then `end`.
-    fn compress_into(&mut self, data: &[u8], out: &mut Vec<u8>, end: &[u8]) {
-        let level = self.level;
-        // Each batch goes to a buffer of its own, as where it belongs in `out` depends on the
-        // size of those before it.
-        let batch = batch_len(data.len().div_ceil(MAX_BLOCK_DATA), self.threads);
-        let mut batches: Vec<(&[u8], Vec<u8>)> = data
-            .chunks(batch * MAX_BLOCK_DATA)
-            .map(|data| (data, Vec::new()))
-            .collect();
-        for_each(
-            batches.iter_mut(),
-            self.threads,
-            &mut self.states,
-            || (Compressor::new(level), vec![0; BATCH * MAX_BLOCK_SIZE]),
-            |(compressor, room), (data, blocks)| {
-                let mut len = 0;
-                for data in data.chunks(MAX_BLOCK_DATA) {
-                    len += compress_block(compressor, data, &mut room[len..])
-                        .expect("0xff00 bytes fit in a block, and each block has 64 KiB");
-                }
-                // Only as long as they are, for memory that is written once and not cleared.
-                *blocks = room[..len].to_vec();
-            },
-        );
-
-        let len: usize = batches.iter().map(|(_, blocks)| blocks.len()).sum();
-        set_len(out, len + end.len());
-        let mut rest = &mut out[..];
-        let mut copies = Vec::with_capacity(batches.len());
-        for (_, blocks) in batches {
-            let out = rest.split_off_mut(..blocks.len()).expect("the sum");
-            copies.push((blocks, out));
-        }
-        rest.copy_from_slice(end);
-        // By value, so that each buffer is freed once it is copied.
-        for_each(
-            copies.into_iter(),
-            self.threads,
-            &mut Vec::new(),
-            || (),
-            |(), (blocks, out)| out.copy_from_slice(&blocks),
-        );
-    }
-}
-
-impl fmt::Debug for ParallelCompressor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ParallelCompressor")
-            .field("level", &self.level)
-            .field("threads", &self.threads)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Decompresses a BGZF file a part at a time, each on several threads.
-///
-/// It keeps a decompressor for each thread, made when first needed, but not the threads: there
-/// are none between calls. Parts of 16 MiB or more keep them busy.
-pub struct ParallelDecompressor {
-    threads: NonZero<usize>,
-    /// Each thread's.
-    states: Vec<Option<Decompressor>>,
-}
-
-impl ParallelDecompressor {
-    /// Creates one that uses up to `threads` threads, the caller's among them.
-    pub fn new(threads: NonZero<usize>) -> Self {
-        Self {
-            threads,
-            states: Vec::new(),
-        }
-    }
-
-    /// Decompresses the whole blocks at the start of `bytes`, the file's next part.
-    ///
-    /// Their data replaces what is in `out`. Returns the length of the blocks: what follows it
-    /// in `bytes` is the start of a block that ends in the file's next part, and has to be given
-    /// again, with that part after it. At the end of the file, it means that the file is cut off.
-    ///
-    /// # Errors
-    ///
-    /// [`DecompressionError::BadData`] if anything in `bytes` is not a BGZF block, or a block is
-    /// damaged. `out` then holds unspecified bytes.
-    ///
-    /// # Panics
-    ///
-    /// If the decompressors cannot be allocated.
-    pub fn decompress(
-        &mut self,
-        bytes: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<usize, DecompressionError> {
-        let mut blocks = Vec::new();
-        let (mut used, mut len) = (0, 0);
-        while let Some(block) = Block::split_from(&bytes[used..])? {
-            used += block.size;
-            len += block.data_len;
-            blocks.push(block);
-        }
-
-        set_len(out, len);
-        let mut rest = &mut out[..];
-        let mut outs = Vec::with_capacity(blocks.len());
-        for block in &blocks {
-            outs.push(rest.split_off_mut(..block.data_len).expect("the sum"));
-        }
-        let batch = batch_len(blocks.len(), self.threads);
-        let failed = AtomicBool::new(false);
-        for_each(
-            blocks.chunks(batch).zip(outs.chunks_mut(batch)),
-            self.threads,
-            &mut self.states,
-            Decompressor::new,
-            |decompressor, (blocks, outs)| {
-                if !failed.load(Ordering::Relaxed) && !decompress_batch(decompressor, blocks, outs)
-                {
-                    failed.store(true, Ordering::Relaxed);
-                }
-            },
-        );
-        if failed.into_inner() {
-            return Err(DecompressionError::BadData);
-        }
-        Ok(used)
-    }
-}
-
-impl fmt::Debug for ParallelDecompressor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ParallelDecompressor")
-            .field("threads", &self.threads)
-            .finish_non_exhaustive()
-    }
+    Ok((blocks, used))
 }
 
 /// Decompresses at most [`BATCH`] blocks, each into the same-numbered buffer, which has its data's
@@ -479,57 +374,31 @@ fn decompress_batch(
         .all(|((block, result), out)| block.is_intact(*result, out))
 }
 
-/// How many of `blocks` blocks a thread takes at a time: fewer than [`BATCH`] if there are few
-/// for `threads` threads, so that none waits long for the others at the end.
-fn batch_len(blocks: usize, threads: NonZero<usize>) -> usize {
-    (blocks / threads.get().saturating_mul(BATCH)).clamp(1, BATCH)
-}
-
-/// Makes `out` `len` bytes long, whatever they are, without clearing more than it must: that
-/// would be one thread's work, and as slow as many threads' decompression.
-fn set_len(out: &mut Vec<u8>, len: usize) {
-    if out.capacity() < len {
-        // Freed first, so that the two are not in memory together. The new one comes cleared
-        // from the system, a page at a time as the threads write to it.
-        *out = Vec::new();
-        *out = vec![0; len];
-    } else {
-        out.resize(len, 0);
-    }
-}
-
-/// Calls `work` on each item, on up to `threads` threads, this one among them. A thread that has
-/// work makes its state with `new`, unless `states` has it from an earlier call.
-fn for_each<T: Send, S: Send>(
+/// Calls `work` on each item, on up to `threads` threads, this one among them, each of which makes
+/// a state with `new` if there is an item for it.
+fn for_each<T: Send, S>(
     items: impl ExactSizeIterator<Item = T> + Send,
     threads: NonZero<usize>,
-    states: &mut Vec<Option<S>>,
     new: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, T) + Sync,
 ) {
-    let threads = threads.get().min(items.len());
-    if states.len() < threads {
-        states.resize_with(threads, || None);
-    }
-    let Some((own, others)) = states[..threads].split_first_mut() else {
-        return;
-    };
+    let others = threads.get().min(items.len()).saturating_sub(1);
     let items = Mutex::new(items);
     // The lock is held only in here, and not while an item is worked on.
     let next = || items.lock().expect("no panic with the lock held").next();
-    let run = |state: &mut Option<S>| {
+    let run = || {
+        let mut state = None;
         while let Some(item) = next() {
             work(state.get_or_insert_with(&new), item);
         }
     };
     thread::scope(|scope| {
-        for state in others {
+        for _ in 0..others {
             // If the system has no more threads to give, those there are do the work.
-            let started = thread::Builder::new().spawn_scoped(scope, || run(state));
-            if started.is_err() {
+            if thread::Builder::new().spawn_scoped(scope, run).is_err() {
                 break;
             }
         }
-        run(own);
+        run();
     });
 }

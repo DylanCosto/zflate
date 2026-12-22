@@ -59,43 +59,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## BGZF
 
-The `bgzf` module, new in 1.2.0, reads and writes the blocks of BAM, BCF and bgzipped VCF files,
-on one thread or several. The threads are the standard library's.
+The `bgzf` module, new in 1.2.0, reads and writes BAM, BCF and bgzipped VCF files as `bgzip`
+does, on one thread or several. The threads are the standard library's.
 
 ```rust
-use std::thread::available_parallelism;
+use std::{fs::File, thread::available_parallelism};
 use zflate::{CompressionLevel, bgzf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = available_parallelism()?;
-    let data = bgzf::decompress(&std::fs::read("reads.bam")?, threads)?;
-    let file = bgzf::compress(&data, CompressionLevel::FASTEST, threads);
-    std::fs::write("again.bam", file)?;
+    let (bam, raw) = (File::open("reads.bam")?, File::create("reads.raw")?);
+    bgzf::decompress_stream(bam, raw, threads)?;
+    let (raw, bam) = (File::open("reads.raw")?, File::create("again.bam")?);
+    bgzf::compress_stream(raw, bam, CompressionLevel::FASTEST, threads)?;
     Ok(())
 }
 ```
 
-- `compress` and `decompress` take a whole file in memory. `ParallelCompressor` and
-  `ParallelDecompressor` take one a part at a time, for files that do not fit:
-  [`examples/bgzf.rs`](examples/bgzf.rs) does that.
+- `compress_stream` and `decompress_stream` take a file of any size, from any `Read` to any
+  `Write`, in a few MB of memory for each thread.
+- `compress` and `decompress` take a whole file in memory.
 - `Block` and `compress_block` take one block, for a thread pool of your own.
 - The number of threads does not change the output. The CPU can, at [level 1](#levels).
-- It has no readers, writers, indexes or seeking. For those, and for the records in the files,
-  see [pasta](https://github.com/DylanCosto/pasta), which uses zflate.
+- It has no indexes or seeking. For those, and for the records in the files, see
+  [pasta](https://github.com/DylanCosto/pasta), which uses zflate.
 
-Speed in GB/s of uncompressed data, in memory and in parts of 16 MiB, on an i5-12600K (6 fast
-cores and 4 slow ones, 16 hardware threads):
+[`examples/bgzf.rs`](examples/bgzf.rs) against `bgzip -@` of htslib 1.24, which uses libdeflate:
+seconds for a BAM of 789 MB uncompressed (ONT) and one of 417 MB (HiFi), read from memory and
+written to `/dev/null`, on an i5-12600K (6 fast cores and 4 slow ones, 16 hardware threads).
 
-| Threads | Decompress ONT | Decompress HiFi | Compress ONT, level 1 | Compress HiFi, level 1 |
-|---:|---:|---:|---:|---:|
-| 1 | 0.96 | 1.16 | 0.61 | 0.70 |
-| 8 | 5.6 | 6.2 | 3.0 | 3.4 |
-| 16 | 7.7 | 7.8 | 3.9 | 4.0 |
+| | Threads | ONT: zflate | bgzip | HiFi: zflate | bgzip |
+|---|---:|---:|---:|---:|---:|
+| Decompression | 1 | 0.84 | 1.12 | 0.38 | 0.52 |
+| | 8 | 0.13 | 0.17 | 0.063 | 0.082 |
+| | 16 | 0.11 | 0.14 | 0.055 | 0.071 |
+| Compression, level 1 | 1 | 1.32 | 3.48 | 0.65 | 1.63 |
+| | 8 | 0.23 | 0.55 | 0.12 | 0.26 |
+| | 16 | 0.21 | 0.46 | 0.11 | 0.22 |
 
-Runs on 16 threads differed by up to 20%. This leaves out reading and writing, which the module
-does not do. The example does them in turn with the work. On those files it compressed faster
-than htslib 1.24's `bgzip` on 1, 8 and 16 threads, and decompressed faster on one, but took
-about 1.4 times as long on 8 and 16.
+Its level 1 files were 8% (ONT) and 10% (HiFi) smaller than bgzip's. A disk slower than the
+decompression makes both take as long as the disk does.
 
 ## Features
 
