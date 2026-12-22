@@ -9,6 +9,8 @@
 //! - `branchless` (on by default): on x86-64 CPUs with AVX2 and BMI2, detected at run time,
 //!   data that compresses up to 8:1 is decoded by a branch-free decoder, which is faster on it.
 //!   It adds about 22 KB to each [`Decompressor`]. Elsewhere it has no effect.
+//! - `fast-level1` (off by default, experimental): `Compressor::try_new_fast`, a faster level 1
+//!   for BGZF blocks of long reads.
 //! - `branchless-always` and `force-portable` are for testing zflate itself.
 
 mod adler32;
@@ -459,6 +461,25 @@ impl Compressor {
         let deflater = Deflater::try_new(level.get()).and_then(alloc::try_box);
         Ok(Self {
             level,
+            deflater: deflater.ok_or(AllocError)?,
+        })
+    }
+
+    /// Experimental: a faster level 1 for BAM of long reads, in inputs of up to 65,535 bytes a
+    /// call, such as BGZF blocks; longer ones get the ordinary level 1. With AVX2 it is more
+    /// than twice as fast as level 1 on them, and the output is mostly smaller; with Nanopore
+    /// qualities binned to a few values it was 6% larger. Illumina reads are as fast and 9%
+    /// larger, and BCF and VCF up to 14% larger for little speed. Without AVX2 it is often
+    /// slower than level 1. The output is the same on every CPU.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`] if the system cannot allocate the tables.
+    #[cfg(feature = "fast-level1")]
+    pub fn try_new_fast() -> Result<Self, AllocError> {
+        let deflater = Deflater::try_new_fast().and_then(alloc::try_box);
+        Ok(Self {
+            level: CompressionLevel::new(1).expect("a level"),
             deflater: deflater.ok_or(AllocError)?,
         })
     }

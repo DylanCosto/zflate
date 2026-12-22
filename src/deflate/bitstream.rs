@@ -36,6 +36,40 @@ impl<'a> BitWriter<'a> {
         self.bitcount += n;
     }
 
+    /// As [`add`](Self::add), for up to 63 bits.
+    #[cfg(feature = "fast-level1")]
+    #[inline(always)]
+    pub(super) fn add_long(&mut self, bits: u64, n: u32) {
+        debug_assert!(self.bitcount + n <= 63 && bits >> n == 0);
+        self.bitbuf |= bits << self.bitcount;
+        self.bitcount += n;
+    }
+
+    /// Adds the low `n` bits of `bits`, whose other bits are 0, and writes the buffer's whole
+    /// bytes, without the check that [`flush`](Self::flush) makes.
+    ///
+    /// # Safety
+    ///
+    /// At least 8 bytes of output are left ([`room`](Self::room)); this uses at most 7.
+    #[cfg(all(feature = "fast-level1", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(super) unsafe fn add_and_flush_unchecked(&mut self, bits: u64, n: u32) {
+        debug_assert!(n <= 56 && bits >> n == 0 && self.bitcount <= 7 && self.room() >= 8);
+        self.bitbuf |= bits << (self.bitcount & 7);
+        self.bitcount += n;
+        // SAFETY: the caller leaves 8 bytes from `pos`.
+        unsafe {
+            self.out
+                .as_mut_ptr()
+                .add(self.pos)
+                .cast::<u64>()
+                .write_unaligned(self.bitbuf.to_le());
+        }
+        self.pos += (self.bitcount >> 3) as usize;
+        self.bitbuf >>= self.bitcount & 0x38;
+        self.bitcount &= 7;
+    }
+
     /// Writes the buffer's whole bytes.
     #[inline(always)]
     pub(super) fn flush(&mut self) {

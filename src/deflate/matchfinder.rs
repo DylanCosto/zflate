@@ -54,7 +54,7 @@ const MIN_PERIODIC_SKIP: usize = 31;
 
 /// The hashes' multiplier, libdeflate's. It is odd, so multiplying by it is invertible:
 /// level 1's short table relies on that to identify four bytes by their product.
-const HASH_MULTIPLIER: u32 = 0x1E35_A7BD;
+pub(super) const HASH_MULTIPLIER: u32 = 0x1E35_A7BD;
 const _: () = assert!(HASH_MULTIPLIER % 2 == 1);
 
 #[inline(always)]

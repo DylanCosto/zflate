@@ -46,6 +46,164 @@ pub(super) fn make_code(max_len: u32, freqs: &[u32], lens: &mut [u8], codewords:
     gen_codewords(a, lens, &len_counts, max_len, num_used);
 }
 
+/// As [`make_code`], but faster, and the code is only close to the best one: the codewords'
+/// lengths come from the frequencies' logarithms, with no sort and no tree. On BAM data the
+/// output grows by less than 0.1%; where two or three symbols take most of the total, it can be
+/// 10%. `N` is a multiple of 16.
+///
+/// Rounding every symbol's ideal length up leaves codewords unused. Moving the point where
+/// lengths round, by as much as still fits, uses most of them; doing that again for only the
+/// symbols whose next shorter codeword fits in the rest, most of those; and the last ones go to
+/// whichever symbols they fit.
+///
+/// All of it is in vectors, over used and unused symbols alike: a codeword of `len` bits takes up
+/// 2^-`len` of a code, as a float just the ideal share with its fraction cleared.
+#[cfg(feature = "fast-level1")]
+#[inline(always)]
+pub(super) fn make_quick_code<const N: usize>(
+    max_len: u32,
+    freqs: &[u32; N],
+    lens: &mut [u8; N],
+    codewords: &mut [u32; N],
+) {
+    const { assert!(N.is_multiple_of(16) && N <= NUM_LITLEN_SYMS) };
+    let total = freqs.iter().sum::<u32>();
+    let num_used = freqs.iter().map(|&f| u32::from(f != 0)).sum::<u32>();
+    if num_used < 3 {
+        return make_code(max_len, freqs, lens, codewords);
+    }
+    // The shares, and the least a codeword takes up: 0 for unused symbols. The frequencies are
+    // small; the conversion from `i32` is the one vectors have.
+    let scale = 1.0 / total as i32 as f32;
+    let shortest = f32::from_bits((127 - max_len) << 23);
+    let (mut shares, mut floors) = ([0u32; N], [0f32; N]);
+    for ((share, floor), &freq) in shares.iter_mut().zip(&mut floors).zip(freqs) {
+        *share = (freq as i32 as f32 * scale).to_bits();
+        *floor = if freq == 0 { 0.0 } else { shortest };
+    }
+
+    /// What a symbol's codeword takes up, if `up` is added to its share's bits before the
+    /// fraction is cleared.
+    #[inline(always)]
+    fn taken(share: u32, floor: f32, up: u32) -> f32 {
+        let x = f32::from_bits((share + up) & 0xff80_0000);
+        let x = if x > floor { x } else { floor };
+        if x < 0.5 { x } else { 0.5 }
+    }
+    /// The sum of [`taken`]. It is exact, as all are multiples of 2^-15, but for shares of 0
+    /// with a high `up`, whose 2^-126 is lost in it.
+    #[inline(always)]
+    fn sum_taken<const N: usize>(shares: &[u32; N], floors: &[f32; N], up: u32) -> f32 {
+        let mut sums = [0f32; 16];
+        let shares = shares.as_chunks::<16>().0;
+        for (shares, floors) in shares.iter().zip(floors.as_chunks::<16>().0) {
+            for ((sum, &share), &floor) in sums.iter_mut().zip(shares).zip(floors) {
+                *sum += taken(share, floor, up);
+            }
+        }
+        sums.iter().sum()
+    }
+    /// The most that can be added to the shares' bits, up to a doubling and to its 16th part, so
+    /// that they take up no more than `room`; and what they take up then.
+    #[inline(always)]
+    fn round_up<const N: usize>(
+        shares: &[u32; N],
+        floors: &[f32; N],
+        (mut up, mut sum): (u32, f32),
+        room: f32,
+    ) -> (u32, f32) {
+        for shift in (19..=22).rev() {
+            let more = up + (1 << shift);
+            let more_sum = sum_taken(shares, floors, more);
+            (up, sum) = if more_sum <= room {
+                (more, more_sum)
+            } else {
+                (up, sum)
+            };
+        }
+        (up, sum)
+    }
+
+    let sum = sum_taken(&shares, &floors, 0);
+    if sum > 1.0 {
+        // Many rare symbols, whose lengths were cut to `max_len`.
+        return make_code(max_len, freqs, lens, codewords);
+    }
+    let (up, sum) = round_up(&shares, &floors, (0, sum), 1.0);
+    // Now only the symbols that take up no more than is left, and so can double that.
+    let left = 1.0 - sum;
+    let mut parts = [0f32; N];
+    for ((part, share), floor) in parts.iter_mut().zip(&mut shares).zip(&mut floors) {
+        *part = taken(*share, *floor, up);
+        let fits = *part <= left;
+        *share = if fits { *share } else { 0 };
+        *floor = if fits { *floor } else { 0.0 };
+    }
+    let sum = sum_taken(&shares, &floors, up);
+    let (up, more) = round_up(&shares, &floors, (up, sum), sum + left);
+    let left = left - (more - sum);
+    for (((len, &part), &share), &floor) in lens.iter_mut().zip(&parts).zip(&shares).zip(&floors) {
+        let again = taken(share, floor, up);
+        let part = if again > part { again } else { part };
+        // An unused symbol's 0 becomes 127.
+        let bits = 127 - (part.to_bits() >> 23) as u8;
+        *len = if bits > 15 { 0 } else { bits };
+    }
+    // What is left, in codewords of `max_len`: shorten the symbol with the shortest codeword
+    // that fits in it, until nothing is left. The longest codeword always fits.
+    let mut left = (left * (1u32 << max_len) as f32) as i32 as u32;
+    while left != 0 {
+        let shortest = (max_len - left.ilog2()) as u16;
+        let mut best = [u16::MAX; 16];
+        for (i, lens) in lens.as_chunks::<16>().0.iter().enumerate() {
+            for (j, (best, &len)) in best.iter_mut().zip(lens).enumerate() {
+                let len = u16::from(len);
+                let key = len << 9 | (16 * i + j) as u16;
+                *best = (*best).min(if len >= shortest { key } else { u16::MAX });
+            }
+        }
+        let best = best.iter().fold(u16::MAX, |a, &b| a.min(b));
+        left -= 1 << (max_len - u32::from(best >> 9));
+        lens[usize::from(best & 0x1ff)] -= 1;
+    }
+
+    // Canonical codewords: the first of each length, then in symbol order. The symbols' two
+    // halves are numbered side by side, so that one need not wait for the other's last number.
+    let (first, second) = lens.split_at(N / 2);
+    let mut next = [[0u32; 2]; 16];
+    let mut codeword = 0;
+    for (len, next) in next
+        .iter_mut()
+        .enumerate()
+        .take(max_len as usize + 1)
+        .skip(1)
+    {
+        let count = |lens: &[u8]| {
+            // Bytes are enough to count 144 symbols, and make the most of vectors.
+            u32::from(lens.iter().map(|&l| u8::from(l == len as u8)).sum::<u8>())
+        };
+        *next = [codeword, codeword + count(first)];
+        codeword = (next[1] + count(second)) << 1;
+    }
+    let (first_words, second_words) = codewords.split_at_mut(N / 2);
+    let halves = first_words
+        .iter_mut()
+        .zip(first)
+        .zip(second_words.iter_mut().zip(second));
+    for ((a, &a_len), (b, &b_len)) in halves {
+        let next_a = &mut next[usize::from(a_len & 15)][0];
+        *a = *next_a;
+        *next_a += 1;
+        let next_b = &mut next[usize::from(b_len & 15)][1];
+        *b = *next_b;
+        *next_b += 1;
+    }
+    for (codeword, &len) in codewords.iter_mut().zip(&*lens) {
+        let reversed = codeword.reverse_bits() >> ((32 - u32::from(len)) & 31);
+        *codeword = if len == 0 { 0 } else { reversed };
+    }
+}
+
 /// Sorts the used symbols by frequency, then by symbol, into `a` as `sym | freq << 10`;
 /// sets the lengths of unused symbols to 0, and returns how many symbols are used. A counting
 /// sort does most of the work, since most frequencies are small; the symbols in its last
@@ -304,5 +462,52 @@ mod tests {
                 .collect();
             build(&freqs, max_len);
         }
+    }
+
+    /// Codes of [`make_quick_code`] are valid, and nearly as good as [`make_code`]'s.
+    #[cfg(feature = "fast-level1")]
+    #[test]
+    fn quick_codes() {
+        fn build_quick<const N: usize>(freqs: &[u32; N], max_len: u32) {
+            let (mut lens, mut codewords) = ([1; N], [1; N]);
+            make_quick_code(max_len, freqs, &mut lens, &mut codewords);
+            check(freqs, max_len, &lens, &codewords);
+            let cost = |lens: &[u8]| -> u64 {
+                let bits = freqs.iter().zip(lens);
+                bits.map(|(&f, &l)| u64::from(f) * u64::from(l)).sum()
+            };
+            let best = cost(&build(freqs, max_len).0);
+            let quick = cost(&lens);
+            // The most it loses is about 10%, where two or three symbols take most of the
+            // total. `make_code` limits lengths by a heuristic, so it can also be ahead.
+            let limit = best * 9 / 8;
+            assert!(quick <= limit + 8, "{quick} bits, not {best}: {freqs:?}");
+        }
+        fn shapes<const N: usize>(max_len: u32) {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            for round in 0..if cfg!(miri) { 20 } else { 3000 } {
+                // From no symbols to all, with shares from equal to steeply falling, and no more
+                // in all than a block has.
+                let (used, slope) = (round % (N + 1), round % 13);
+                let mut freqs = [0u32; N];
+                for i in 0..used {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let shift = (i * slope / 16).min(15);
+                    freqs[(i * 7 + round) % N] =
+                        (((x >> 40) as u32 % (65_000 / used as u32)) >> shift) + 1;
+                }
+                build_quick(&freqs, max_len);
+            }
+            // One symbol with nearly everything, and the most even code.
+            let mut freqs = [1; N];
+            build_quick(&freqs, max_len);
+            freqs[N / 2] = 65_000;
+            build_quick(&freqs, max_len);
+        }
+        shapes::<288>(14);
+        shapes::<32>(15);
+        shapes::<32>(7);
     }
 }

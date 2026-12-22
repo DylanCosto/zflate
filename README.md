@@ -67,6 +67,17 @@ have it. To leave it out, set `default-features = false`:
 zflate = { git = "https://github.com/DylanCosto/zflate", default-features = false }
 ```
 
+`fast-level1`, off by default, adds an experimental, faster level 1 for BGZF blocks of long
+reads, `Compressor::try_new_fast`. It takes up to 65,535 bytes a call; longer inputs get the
+ordinary level 1. On eight PacBio and Nanopore BAMs, on one CPU with AVX2 (i5-12600K), it
+was 2.1–2.8 times as fast as level 1 and 1.06–1.47 times as fast as ISA-L's level 1, with
+smaller output than ISA-L's. ISA-L also has AVX-512 code, which that CPU cannot run, so the
+comparison says nothing about a CPU with AVX-512. Against level 1, the output was 6–11%
+smaller on seven of the BAMs, but 6% larger on Nanopore reads with binned qualities, 9%
+larger on Illumina BAM and up to 14% larger on BCF and VCF. Without AVX2 it is often slower
+than level 1. Releases up to 1.0.1 do not have it
+([results](docs/COMPRESSOR-PLAN.md#an-experimental-level-1-for-bam-fast-level1)).
+
 ## Levels
 
 | Level | Method | Size against libdeflate's |

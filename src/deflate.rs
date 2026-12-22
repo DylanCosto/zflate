@@ -5,6 +5,8 @@
 mod bitstream;
 mod block;
 mod default_costs;
+#[cfg(feature = "fast-level1")]
+mod fast;
 mod huffman;
 mod matchfinder;
 mod near_optimal;
@@ -31,6 +33,9 @@ enum Strategy {
     Stored,
     /// Level 1.
     Fastest(HashTable),
+    /// The experimental level 1 for short inputs, and the ordinary one for the rest.
+    #[cfg(feature = "fast-level1")]
+    FastShort(fast::Fast, HashTable),
     /// Levels 2 to 4.
     Greedy(HashChains),
     /// Level 5: lazy, but taking no 3-byte matches, and so keeping no 3-byte hash table. On
@@ -116,6 +121,17 @@ impl Deflater {
         })
     }
 
+    /// The experimental level 1, or `None` if its tables cannot be allocated.
+    #[cfg(feature = "fast-level1")]
+    pub(crate) fn try_new_fast() -> Option<Self> {
+        let mut deflater = Self::try_new(1)?;
+        let Strategy::Fastest(table) = deflater.strategy else {
+            unreachable!("level 1's strategy")
+        };
+        deflater.strategy = Strategy::FastShort(fast::Fast::try_new()?, table);
+        Some(deflater)
+    }
+
     /// Compresses `data` into `out` as raw DEFLATE, returning the length written, or `None`
     /// if it does not fit.
     pub(crate) fn compress(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -129,6 +145,14 @@ impl Deflater {
         match &mut self.strategy {
             Strategy::Stored => unreachable!("level 0 stores every input"),
             Strategy::Fastest(table) => {
+                parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
+            }
+            #[cfg(feature = "fast-level1")]
+            Strategy::FastShort(fast, _) if data.len() <= SMALL_INPUT_MAX => {
+                fast.compress(&mut ctx.coder, data, &mut w);
+            }
+            #[cfg(feature = "fast-level1")]
+            Strategy::FastShort(_, table) => {
                 parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
             }
             // Inputs up to 64 KiB, BGZF's, keep positions without a window to move.

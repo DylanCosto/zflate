@@ -12,6 +12,8 @@ use super::{
         PRECODE_EXTRA_BITS, PRECODE_LENS_PERMUTATION, length_slot, offset_slot, static_litlen_len,
     },
 };
+#[cfg(feature = "fast-level1")]
+use super::{fast::Chunk, huffman::make_quick_code};
 
 /// A run of literals and the match after it. The block's last sequence has no match
 /// (length 0): it holds the literals after the last match.
@@ -111,7 +113,7 @@ struct Precode {
     lens: [u8; NUM_PRECODE_SYMS],
     codewords: [u32; NUM_PRECODE_SYMS],
     /// Each a precode symbol, with its extra bits' value above bit 5.
-    items: [u32; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS],
+    items: [u32; MAX_ITEMS],
     num_items: usize,
     num_litlen_syms: usize,
     num_offset_syms: usize,
@@ -132,10 +134,13 @@ pub(super) const OPTIMUM_OFFSET_SHIFT: u32 = 9;
 pub(super) const OPTIMUM_LEN_MASK: u32 = (1 << OPTIMUM_OFFSET_SHIFT) - 1;
 
 /// What a block is made of: sequences of literals and matches, from the greedy and lazy
-/// parsers, or the near-optimal parser's path through the block's nodes.
+/// parsers, the near-optimal parser's path through the block's nodes, or the fast parser's
+/// chunks.
 pub(super) enum Body<'a> {
     Sequences(&'a [Sequence]),
     Optimum(&'a [OptimumNode]),
+    #[cfg(feature = "fast-level1")]
+    Chunks(&'a [Chunk]),
 }
 
 /// The state for ending blocks, kept between them and between calls.
@@ -154,7 +159,6 @@ struct WriteTables {
     literal: [u32; NUM_LITERALS],
     length: [u32; LENGTH_TABLE_LEN],
     offset: [u32; OFFSET_SLOT_TABLE_LEN],
-    end_of_block: u32,
 }
 
 /// `bits` (at most 24 of them) and their count, in one word.
@@ -174,7 +178,6 @@ impl WriteTables {
             literal: [0; NUM_LITERALS],
             length: [0; LENGTH_TABLE_LEN],
             offset: [0; OFFSET_SLOT_TABLE_LEN],
-            end_of_block: 0,
         }
     }
 
@@ -204,8 +207,6 @@ impl WriteTables {
                 u32::from(codes.offset_lens[slot]),
             );
         }
-        let (codeword, len) = litlen(END_OF_BLOCK);
-        self.end_of_block = packed(codeword, len);
     }
 }
 
@@ -222,7 +223,7 @@ impl BlockCoder {
                 freqs: [0; NUM_PRECODE_SYMS],
                 lens: [0; NUM_PRECODE_SYMS],
                 codewords: [0; NUM_PRECODE_SYMS],
-                items: [0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS],
+                items: [0; MAX_ITEMS],
                 num_items: 0,
                 num_litlen_syms: 0,
                 num_offset_syms: 0,
@@ -245,6 +246,36 @@ impl BlockCoder {
         self.freqs.litlen[END_OF_BLOCK] += 1;
         self.make_codes();
         self.flush_block(w, data, body, is_final);
+    }
+
+    /// As [`finish_block`](Self::finish_block), with codes that are built faster and are only
+    /// nearly the best. Compiled for the caller's CPU features.
+    #[cfg(feature = "fast-level1")]
+    #[inline(always)]
+    pub(super) fn finish_block_quick(
+        &mut self,
+        w: &mut BitWriter<'_>,
+        data: &[u8],
+        body: Body<'_>,
+        is_final: bool,
+    ) {
+        self.freqs.litlen[END_OF_BLOCK] += 1;
+        let codes = &mut self.codes;
+        make_quick_code(
+            MAX_LITLEN_CODEWORD_LEN,
+            &self.freqs.litlen,
+            &mut codes.litlen_lens,
+            &mut codes.litlen_codewords,
+        );
+        make_quick_code(
+            MAX_OFFSET_CODEWORD_LEN,
+            &self.freqs.offset,
+            &mut codes.offset_lens,
+            &mut codes.offset_codewords,
+        );
+        self.build_precode(quick_precode);
+        let costs = self.costs(data.len(), w.bitcount());
+        self.write_block(w, data, body, is_final, costs);
     }
 
     /// Builds the block's codes from `self.freqs`, which counts the end-of-block symbol.
@@ -277,7 +308,7 @@ impl BlockCoder {
     /// The dynamic block's cost in bits with the codes built, but for BFINAL and BTYPE: what
     /// the near-optimal parser minimizes.
     pub(super) fn true_cost(&mut self) -> u32 {
-        self.build_precode();
+        self.build_precode(make_code);
         self.costs(0, 0).0 - 3
     }
 
@@ -299,9 +330,22 @@ impl BlockCoder {
         body: Body<'_>,
         is_final: bool,
     ) {
+        self.build_precode(make_code);
+        let costs = self.costs(data.len(), w.bitcount());
+        self.write_block(w, data, body, is_final, costs);
+    }
+
+    /// Writes the block as the type with the lowest of [`costs`](Self::costs), once the codes
+    /// and the precode are built.
+    fn write_block(
+        &mut self,
+        w: &mut BitWriter<'_>,
+        data: &[u8],
+        body: Body<'_>,
+        is_final: bool,
+        (dynamic, fixed, stored): (u32, u32, u32),
+    ) {
         debug_assert!(w.bitcount() <= 7 && !w.overflowed());
-        self.build_precode();
-        let (dynamic, fixed, stored) = self.costs(data.len(), w.bitcount());
         let best = dynamic.min(fixed).min(stored);
         // Knowing the block's size, check once that it fits.
         if (w.bitcount() as usize + best as usize).div_ceil(8) > w.room() {
@@ -325,17 +369,27 @@ impl BlockCoder {
                 self.write_dynamic_header(w, is_final);
             }
             let codes = if use_fixed { &self.fixed } else { &self.codes };
-            self.write.fill(codes);
+            let (end_of_block, end_of_block_len) = (
+                codes.litlen_codewords[END_OF_BLOCK],
+                u32::from(codes.litlen_lens[END_OF_BLOCK]),
+            );
             // The body's loop works on a local writer, which the compiler keeps in
             // registers; through `w`, it would store the buffer back after every sequence.
             let mut local = std::mem::replace(w, BitWriter::new(&mut []));
             match body {
-                Body::Sequences(seqs) => write_sequences(&mut local, &self.write, data, seqs),
-                Body::Optimum(nodes) => write_optimum(&mut local, &self.write, data.len(), nodes),
+                Body::Sequences(seqs) => {
+                    self.write.fill(codes);
+                    write_sequences(&mut local, &self.write, data, seqs);
+                }
+                Body::Optimum(nodes) => {
+                    self.write.fill(codes);
+                    write_optimum(&mut local, &self.write, data.len(), nodes);
+                }
+                #[cfg(feature = "fast-level1")]
+                Body::Chunks(chunks) => tokens::write(&mut local, codes, data, chunks),
             }
             *w = local;
-            let (bits, len) = unpacked(self.write.end_of_block);
-            w.add(bits, len);
+            w.add(end_of_block, end_of_block_len);
             w.flush();
         }
         debug_assert!(
@@ -347,6 +401,7 @@ impl BlockCoder {
 
     /// The cost in bits of the block as dynamic, fixed (static) and stored blocks, from the
     /// bit position `bitcount` within a byte.
+    #[inline(always)]
     fn costs(&self, block_len: usize, bitcount: u32) -> (u32, u32, u32) {
         let (freqs, codes, fixed, pre) = (&self.freqs, &self.codes, &self.fixed, &self.precode);
         // Every block starts with BFINAL and BTYPE.
@@ -356,15 +411,15 @@ impl BlockCoder {
             dynamic += freq * (u32::from(extra) + u32::from(len));
         }
         // Literals and the end-of-block symbol, which has no extra bits.
-        for sym in 0..=END_OF_BLOCK {
-            let freq = if sym == END_OF_BLOCK {
-                1
-            } else {
-                freqs.litlen[sym]
-            };
-            dynamic += freq * u32::from(codes.litlen_lens[sym]);
-            fixed_cost += freq * u32::from(fixed.litlen_lens[sym]);
+        let literals = freqs.litlen[..END_OF_BLOCK].iter();
+        for (&freq, &len) in literals.clone().zip(&codes.litlen_lens) {
+            dynamic += freq * u32::from(len);
         }
+        for (&freq, &len) in literals.zip(&fixed.litlen_lens) {
+            fixed_cost += freq * u32::from(len);
+        }
+        dynamic += u32::from(codes.litlen_lens[END_OF_BLOCK]);
+        fixed_cost += u32::from(fixed.litlen_lens[END_OF_BLOCK]);
         for (slot, &extra) in LENGTH_EXTRA_BITS.iter().enumerate() {
             let sym = FIRST_LEN_SYM + slot;
             let extra = u32::from(extra);
@@ -384,8 +439,10 @@ impl BlockCoder {
         (dynamic, fixed_cost, stored)
     }
 
-    /// Run-length codes the dynamic code's lengths and builds the precode for them.
-    fn build_precode(&mut self) {
+    /// Run-length codes the dynamic code's lengths and builds the precode for them, with
+    /// [`make_code`] or as it does.
+    #[inline(always)]
+    fn build_precode(&mut self, make_code: impl Fn(u32, &[u32], &mut [u8], &mut [u32])) {
         let codes = &self.codes;
         let pre = &mut self.precode;
         // Trailing unused symbols need not be sent, down to 257 literal/length symbols and 1
@@ -423,71 +480,170 @@ impl BlockCoder {
     /// code lengths in the precode.
     fn write_dynamic_header(&self, w: &mut BitWriter<'_>, is_final: bool) {
         let pre = &self.precode;
-        w.add(u32::from(is_final), 1);
-        w.add(2, 2);
-        w.add(pre.num_litlen_syms as u32 - 257, 5);
-        w.add(pre.num_offset_syms as u32 - 1, 5);
-        w.add(pre.num_explicit_lens as u32 - 4, 4);
+        // A local writer stays in registers.
+        let mut local = std::mem::replace(w, BitWriter::new(&mut []));
+        local.add(u32::from(is_final), 1);
+        local.add(2, 2);
+        local.add(pre.num_litlen_syms as u32 - 257, 5);
+        local.add(pre.num_offset_syms as u32 - 1, 5);
+        local.add(pre.num_explicit_lens as u32 - 4, 4);
         // With the 7 bits that may be pending, 18 lengths more fit in the buffer: write the
         // first now, and the rest after a flush.
         let precode_len = |i: usize| u32::from(pre.lens[usize::from(PRECODE_LENS_PERMUTATION[i])]);
-        w.add(precode_len(0), 3);
-        w.flush();
+        local.add(precode_len(0), 3);
+        local.flush();
         for i in 1..pre.num_explicit_lens {
-            w.add(precode_len(i), 3);
+            local.add(precode_len(i), 3);
         }
-        w.flush();
-        for &item in &pre.items[..pre.num_items] {
-            let sym = (item & 0x1f) as usize;
-            w.add(pre.codewords[sym], u32::from(pre.lens[sym]));
-            w.add(item >> 5, u32::from(PRECODE_EXTRA_BITS[sym]));
-            w.flush();
+        local.flush();
+        // Four items of at most 14 bits fit with the 7 pending bits.
+        for items in pre.items[..pre.num_items].chunks(4) {
+            for &item in items {
+                let sym = (item & 0x1f) as usize;
+                local.add(pre.codewords[sym], u32::from(pre.lens[sym]));
+                local.add(item >> 5, u32::from(PRECODE_EXTRA_BITS[sym]));
+            }
+            local.flush();
         }
+        *w = local;
     }
 }
+
+/// [`make_quick_code`] for the precode, whose symbols do not fill whole vectors.
+#[cfg(feature = "fast-level1")]
+#[inline(always)]
+fn quick_precode(max_len: u32, freqs: &[u32], lens: &mut [u8], codewords: &mut [u32]) {
+    let mut padded = ([0; 32], [0; 32], [0; 32]);
+    padded.0[..freqs.len()].copy_from_slice(freqs);
+    make_quick_code(max_len, &padded.0, &mut padded.1, &mut padded.2);
+    lens.copy_from_slice(&padded.1[..lens.len()]);
+    codewords.copy_from_slice(&padded.2[..codewords.len()]);
+}
+
+/// The most items [`precode_items`] makes, and room for it to write past them.
+const MAX_ITEMS: usize = NUM_LITLEN_SYMS + NUM_OFFSET_SYMS + 2;
 
 /// Run-length codes `lens` with the precode's symbols: 16 repeats the previous length 3 to
 /// 6 times, 17 gives 3 to 10 zeros and 18 gives 11 to 138. Fills `freqs` and `items`, and
 /// returns the number of items.
-fn precode_items(lens: &[u8], freqs: &mut [u32; NUM_PRECODE_SYMS], items: &mut [u32]) -> usize {
-    freqs.fill(0);
-    let mut n = 0;
-    let mut push = |item: u32, freqs: &mut [u32; NUM_PRECODE_SYMS]| {
-        freqs[(item & 0x1f) as usize] += 1;
-        items[n] = item;
-        n += 1;
+fn precode_items(
+    lens: &[u8],
+    freqs: &mut [u32; NUM_PRECODE_SYMS],
+    items: &mut [u32; MAX_ITEMS],
+) -> usize {
+    /// What all but the longest runs become: up to three items, whichever the count, so that
+    /// the runs' lengths, which hardly repeat, are not branched on.
+    #[derive(Clone, Copy)]
+    struct Run {
+        /// The first two items; the first gets the run's length added.
+        items: [u16; 2],
+        /// Whether to add the length to the second too, as a mask. The third is the length.
+        second: u16,
+        count: u16,
+    }
+    /// The longest run of zeros, and of another length, in `RUNS`.
+    const MAX_ZEROS: usize = 138;
+    const MAX_OTHERS: usize = 7;
+    /// By count, the runs of zeros, then those of another length.
+    const RUNS: [Run; MAX_ZEROS + 1 + MAX_OTHERS + 1] = {
+        let mut runs = [Run {
+            items: [0, 0],
+            second: u16::MAX,
+            count: 0,
+        }; MAX_ZEROS + 1 + MAX_OTHERS + 1];
+        let mut n = 0;
+        while n <= MAX_ZEROS {
+            let (item, count) = match n {
+                0..=2 => (0, n as u16),
+                3..=10 => (17 | (n as u16 - 3) << 5, 1),
+                _ => (18 | (n as u16 - 11) << 5, 1),
+            };
+            runs[n].items[0] = item;
+            runs[n].count = count;
+            n += 1;
+        }
+        let mut n = 0;
+        while n <= MAX_OTHERS {
+            let run = &mut runs[MAX_ZEROS + 1 + n];
+            run.count = n as u16;
+            if n >= 4 {
+                run.items[1] = 16 | (n as u16 - 4) << 5;
+                run.second = 0;
+                run.count = 2;
+            }
+            n += 1;
+        }
+        runs
     };
-    let mut start = 0;
-    while start < lens.len() {
-        let len = lens[start];
-        let mut end = start + 1;
-        while end < lens.len() && lens[end] == len {
-            end += 1;
+
+    // A set bit for each position that differs from the one before it: the runs' starts and,
+    // with a length that does not occur around them, the end.
+    let mut padded = [u8::MAX; 1 + 6 * 64];
+    padded[1..=lens.len()].copy_from_slice(lens);
+    let mut starts = [0u8; 6 * 64];
+    for ((start, a), b) in starts.iter_mut().zip(&padded).zip(&padded[1..]) {
+        *start = u8::from(a != b);
+    }
+    let (mut n, mut start) = (0, 0);
+    for (i, starts) in starts.as_chunks::<64>().0.iter().enumerate() {
+        let mut bits = 0;
+        for (i, eight) in starts.as_chunks::<8>().0.iter().enumerate() {
+            // Moves each byte's bit to its place in the top byte.
+            let eight = u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            bits |= eight << (8 * i);
         }
-        if len == 0 {
-            while end - start >= 11 {
-                let extra = (end - start - 11).min(0x7f);
-                push(18 | (extra as u32) << 5, freqs);
-                start += 11 + extra;
+        while bits != 0 {
+            let end = 64 * i + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let len = u32::from(padded[1 + start]);
+            let mut count = end - start;
+            start = end;
+            let is_other = usize::from(len != 0);
+            let (runs, max) = (
+                [0, MAX_ZEROS + 1][is_other],
+                [MAX_ZEROS, MAX_OTHERS][is_other],
+            );
+            if count > max {
+                crate::cold_path();
+                if len == 0 {
+                    while count > MAX_ZEROS {
+                        items[n] = 18 | (138 - 11) << 5;
+                        n += 1;
+                        count -= 138;
+                    }
+                } else {
+                    // The length, then repeats of it, but for the last few.
+                    items[n] = len;
+                    n += 1;
+                    count -= 1;
+                    while count >= 3 {
+                        let repeats = count.min(6);
+                        items[n] = 16 | (repeats as u32 - 3) << 5;
+                        n += 1;
+                        count -= repeats;
+                    }
+                }
             }
-            if end - start >= 3 {
-                let extra = (end - start - 3).min(0x7);
-                push(17 | (extra as u32) << 5, freqs);
-                start += 3 + extra;
-            }
-        } else if end - start >= 4 {
-            push(u32::from(len), freqs);
-            start += 1;
-            while end - start >= 3 {
-                let extra = (end - start - 3).min(0x3);
-                push(16 | (extra as u32) << 5, freqs);
-                start += 3 + extra;
-            }
+            let run = RUNS[runs + count];
+            let to: &mut [u32; 3] = items[n..].first_chunk_mut().expect("room for three");
+            to[0] = u32::from(run.items[0]) | len;
+            to[1] = u32::from(run.items[1]) | len & u32::from(run.second);
+            to[2] = len;
+            n += usize::from(run.count);
         }
-        for _ in start..end {
-            push(u32::from(len), freqs);
-        }
-        start = end;
+    }
+    // Two tables, so that a repeated symbol does not wait for its own last count.
+    let mut counts = [[0u32; 32]; 2];
+    let (pairs, last) = items[..n].as_chunks::<2>();
+    for &[a, b] in pairs {
+        counts[0][(a & 0x1f) as usize] += 1;
+        counts[1][(b & 0x1f) as usize] += 1;
+    }
+    if let [last] = last {
+        counts[0][(last & 0x1f) as usize] += 1;
+    }
+    for (sym, freq) in freqs.iter_mut().enumerate() {
+        *freq = counts[0][sym] + counts[1][sym];
     }
     n
 }
@@ -566,6 +722,283 @@ fn write_match(w: &mut BitWriter<'_>, tables: &WriteTables, length: u32, offset:
     w.flush();
 }
 
+/// Writing the fast parser's tokens.
+#[cfg(feature = "fast-level1")]
+mod tokens {
+    use super::{Codes, packed, unpacked};
+    use crate::deflate::{
+        bitstream::BitWriter,
+        fast::{CHUNK, Chunk, NO_OFFSET, TOKEN_EXTRA_SHIFT, TOKEN_SLOT_SHIFT, TOKEN_SYMS, Token},
+        tables::{
+            FIRST_LEN_SYM, LENGTH_EXTRA_BITS, LENGTH_SLOT_BASE, MAX_LITLEN_CODEWORD_LEN,
+            MIN_MATCH_LEN, NUM_LITERALS, OFFSET_EXTRA_BITS,
+        },
+    };
+
+    /// What each part of a token becomes.
+    struct Tables {
+        /// A literal's codeword, or a length's and its extra bits, with their count above bit
+        /// 24 ([`packed`]).
+        syms: [u32; TOKEN_SYMS],
+        /// An offset slot's codeword; its length above bit 16; that and its extra bits' count
+        /// above bit 24. All 0 for a literal.
+        slots: [u32; 32],
+    }
+
+    impl Tables {
+        #[inline(always)]
+        fn fill(&mut self, codes: &Codes) {
+            let (literals, lengths) = self.syms.split_at_mut(NUM_LITERALS);
+            let codewords = codes.litlen_codewords.iter().zip(&codes.litlen_lens);
+            for (entry, (&codeword, &len)) in literals.iter_mut().zip(codewords) {
+                *entry = packed(codeword, u32::from(len));
+            }
+            // A slot's lengths follow each other, and their extra bits count up from 0. The
+            // longest match has a slot of its own, which overwrites the last of slot 27's.
+            for (slot, (&base, &extra)) in
+                LENGTH_SLOT_BASE.iter().zip(&LENGTH_EXTRA_BITS).enumerate()
+            {
+                let len = u32::from(codes.litlen_lens[FIRST_LEN_SYM + slot]);
+                let codeword = codes.litlen_codewords[FIRST_LEN_SYM + slot];
+                let entry = packed(codeword, len + u32::from(extra));
+                let first = (base - MIN_MATCH_LEN) as usize;
+                for (i, slot) in lengths[first..][..1 << extra].iter_mut().enumerate() {
+                    *slot = entry | (i as u32) << len;
+                }
+            }
+            for (slot, entry) in self.slots[..NO_OFFSET as usize].iter_mut().enumerate() {
+                let len = u32::from(codes.offset_lens[slot]);
+                let with_extra = len + u32::from(OFFSET_EXTRA_BITS[slot]);
+                *entry = codes.offset_codewords[slot] | len << 16 | with_extra << 24;
+            }
+        }
+    }
+
+    /// Writes the chunks, whose bytes are `data`, but not the end of the block.
+    pub(super) fn write(w: &mut BitWriter<'_>, codes: &Codes, data: &[u8], chunks: &[Chunk]) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::deflate::fast::has_avx2() {
+            // SAFETY: the CPU has the features.
+            unsafe { write_avx2(w, codes, data, chunks) };
+            return;
+        }
+        write_with::<false>(w, codes, data, chunks);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn write_avx2(w: &mut BitWriter<'_>, codes: &Codes, data: &[u8], chunks: &[Chunk]) {
+        write_with::<true>(w, codes, data, chunks);
+    }
+
+    /// With `AVX2`, called only where the CPU has the features of `write_avx2`.
+    #[inline(always)]
+    fn write_with<const AVX2: bool>(
+        w: &mut BitWriter<'_>,
+        codes: &Codes,
+        data: &[u8],
+        chunks: &[Chunk],
+    ) {
+        // Only what some chunk needs: blocks are often all literals or all tokens.
+        let mut tables = Tables {
+            syms: [0; TOKEN_SYMS],
+            slots: [0; 32],
+        };
+        if chunks.iter().any(|chunk| chunk.tokens().is_some()) {
+            tables.fill(codes);
+        }
+        // Codewords at the top of a word, and their lengths at its bottom.
+        let mut at_top = [0; NUM_LITERALS];
+        if chunks.iter().any(|chunk| chunk.tokens().is_none()) {
+            let codewords = codes.litlen_codewords.iter().zip(&codes.litlen_lens);
+            for (entry, (&codeword, &len)) in at_top.iter_mut().zip(codewords) {
+                *entry = u64::from(codeword).rotate_right(u32::from(len)) | u64::from(len);
+            }
+        }
+        for (chunk, data) in chunks.iter().zip(data.chunks(CHUNK)) {
+            match chunk.tokens() {
+                None => write_literals(w, &at_top, data),
+                Some(tokens) => {
+                    #[cfg(target_arch = "x86_64")]
+                    let tokens = if AVX2 {
+                        // SAFETY: the caller's: the CPU has the features.
+                        unsafe { x86::write(w, &tables, tokens) }
+                    } else {
+                        tokens
+                    };
+                    write_portable(w, &tables, tokens);
+                }
+            }
+        }
+    }
+
+    /// Writes literals, four at a time. Each entry of `literals` has a codeword in its top bits
+    /// and the codeword's length in its lowest.
+    #[inline(always)]
+    fn write_literals(w: &mut BitWriter<'_>, literals: &[u64; NUM_LITERALS], data: &[u8]) {
+        // The codewords and the 7 bits that may be pending fit in the buffer.
+        const _: () = assert!(4 * MAX_LITLEN_CODEWORD_LEN + 7 <= 63);
+        // A local writer stays in registers.
+        let mut local = std::mem::replace(w, BitWriter::new(&mut []));
+        // Literal chunks are whole, so nothing is left over.
+        let (fours, rest) = data.as_chunks::<4>();
+        debug_assert!(rest.is_empty());
+        for four in fours {
+            // Each codeword pushes the earlier ones down from the top, and the lengths below
+            // them out; a shift by an entry takes its low 6 bits, the length. The lengths add
+            // up in the low bits of `len`.
+            let (mut bits, mut len) = (0u64, 0u32);
+            for &literal in four {
+                let entry = literals[usize::from(literal)];
+                bits = bits >> (entry & 63) | entry;
+                len = len.wrapping_add(entry as u32);
+            }
+            let len = len & 63;
+            local.add_long(bits >> (64 - len), len);
+            local.flush();
+        }
+        *w = local;
+    }
+
+    #[inline(always)]
+    fn write_portable(w: &mut BitWriter<'_>, tables: &Tables, tokens: &[Token]) {
+        for &token in tokens {
+            // At most 47 bits with the 7 that may be pending.
+            let (bits, len) = unpacked(tables.syms[token as usize & (TOKEN_SYMS - 1)]);
+            w.add(bits, len);
+            let slot = tables.slots[(token >> TOKEN_SLOT_SHIFT & 31) as usize];
+            let codeword_len = slot >> 16 & 0xff;
+            w.add(slot & 0xffff, codeword_len);
+            w.add(token >> TOKEN_EXTRA_SHIFT, (slot >> 24) - codeword_len);
+            w.flush();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod x86 {
+        use std::arch::x86_64::*;
+
+        use super::{BitWriter, TOKEN_EXTRA_SHIFT, TOKEN_SLOT_SHIFT, TOKEN_SYMS, Tables, Token};
+
+        /// How many eights of tokens are looked up before they are written.
+        const BATCH: usize = 16;
+        /// Room for a batch's 64 pairs, at most 7 bytes each, and the last store's 8 bytes.
+        const BATCH_ROOM: usize = 7 * 4 * BATCH + 8;
+
+        /// Four numbers of 64 bits, aligned as vectors are.
+        #[derive(Clone, Copy)]
+        #[repr(C, align(32))]
+        struct Four([u64; 4]);
+
+        /// Writes the tokens eight at a time, and returns the rest: the last few, and any that
+        /// come within [`BATCH_ROOM`] of the output's end.
+        ///
+        /// Where a store goes depends on the lengths looked up for all tokens before it, and a
+        /// gather appears to wait until the addresses of all earlier stores are known. So the
+        /// lookups go first, for a batch of tokens, and the bits are written after them;
+        /// eight by eight, this took nearly twice as long.
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        pub(super) fn write<'t>(
+            w: &mut BitWriter<'_>,
+            tables: &Tables,
+            tokens: &'t [Token],
+        ) -> &'t [Token] {
+            // A local writer stays in registers.
+            let mut local = std::mem::replace(w, BitWriter::new(&mut []));
+            let mut pairs = [Four([0; 4]); BATCH];
+            let mut lens = [Four([0; 4]); BATCH];
+            let mut rest = tokens;
+            while rest.len() >= 8 && local.room() >= BATCH_ROOM {
+                let (batch, after) = rest.split_at((rest.len() / 8).min(BATCH) * 8);
+                rest = after;
+                let mut too_long = _mm256_setzero_si256();
+                let eights = batch.as_chunks::<8>().0;
+                for ((eight, pairs), lens) in eights.iter().zip(&mut pairs).zip(&mut lens) {
+                    let (pair, len) = look_up(tables, eight);
+                    too_long =
+                        _mm256_or_si256(too_long, _mm256_cmpgt_epi64(len, _mm256_set1_epi64x(56)));
+                    // SAFETY: each is 32 bytes, and aligned to them.
+                    unsafe {
+                        _mm256_store_si256(pairs.0.as_mut_ptr().cast(), pair);
+                        _mm256_store_si256(lens.0.as_mut_ptr().cast(), len);
+                    }
+                }
+                if _mm256_testz_si256(too_long, too_long) == 0 {
+                    // Two long matches side by side.
+                    crate::cold_path();
+                    super::write_portable(&mut local, tables, batch);
+                    continue;
+                }
+                for (pairs, lens) in pairs[..eights.len()].iter().zip(&lens) {
+                    for (&pair, &len) in pairs.0.iter().zip(&lens.0) {
+                        // SAFETY: the batch had `BATCH_ROOM` bytes: before this pair at most
+                        // 63 others took 7 bytes each, and this one needs 8.
+                        unsafe { local.add_and_flush_unchecked(pair, len as u32) };
+                    }
+                }
+            }
+            *w = local;
+            rest
+        }
+
+        /// The bits of four pairs of tokens and their lengths. Where a length is over 56, the
+        /// bits are wrong.
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        #[inline]
+        fn look_up(tables: &Tables, eight: &[Token; 8]) -> (__m256i, __m256i) {
+            let low_half = _mm256_set1_epi64x(0xffff_ffff);
+            // SAFETY: the array is 32 bytes.
+            let token = unsafe { _mm256_loadu_si256(eight.as_ptr().cast()) };
+            let sym = _mm256_and_si256(token, _mm256_set1_epi32(TOKEN_SYMS as i32 - 1));
+            let slot = _mm256_and_si256(
+                _mm256_srli_epi32::<{ TOKEN_SLOT_SHIFT as i32 }>(token),
+                _mm256_set1_epi32(31),
+            );
+            // SAFETY: the indices are below 512 and 32, the tables' lengths.
+            let (sym, slot) = unsafe {
+                (
+                    _mm256_i32gather_epi32::<4>(tables.syms.as_ptr().cast(), sym),
+                    _mm256_i32gather_epi32::<4>(tables.slots.as_ptr().cast(), slot),
+                )
+            };
+            // Each token's two halves: the symbol's bits, then the offset's codeword and extra
+            // bits.
+            let sym_len = _mm256_srli_epi32::<24>(sym);
+            let sym = _mm256_and_si256(sym, _mm256_set1_epi32(0xff_ffff));
+            let offset_len = _mm256_srli_epi32::<24>(slot);
+            let codeword_len =
+                _mm256_and_si256(_mm256_srli_epi32::<16>(slot), _mm256_set1_epi32(0xff));
+            let extra = _mm256_srli_epi32::<{ TOKEN_EXTRA_SHIFT as i32 }>(token);
+            let offset = _mm256_or_si256(
+                _mm256_and_si256(slot, _mm256_set1_epi32(0xffff)),
+                _mm256_sllv_epi32(extra, codeword_len),
+            );
+            let len = _mm256_add_epi32(sym_len, offset_len);
+            // The even tokens and the odd ones, joined to 64 bits each.
+            let even = _mm256_or_si256(
+                _mm256_and_si256(sym, low_half),
+                _mm256_sllv_epi64(
+                    _mm256_and_si256(offset, low_half),
+                    _mm256_and_si256(sym_len, low_half),
+                ),
+            );
+            let odd = _mm256_or_si256(
+                _mm256_srli_epi64::<32>(sym),
+                _mm256_sllv_epi64(
+                    _mm256_srli_epi64::<32>(offset),
+                    _mm256_srli_epi64::<32>(sym_len),
+                ),
+            );
+            let even_len = _mm256_and_si256(len, low_half);
+            let odd_len = _mm256_srli_epi64::<32>(len);
+            (
+                _mm256_or_si256(even, _mm256_sllv_epi64(odd, even_len)),
+                _mm256_add_epi64(even_len, odd_len),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,7 +1006,7 @@ mod tests {
     #[test]
     fn precode_runs() {
         let mut freqs = [0; NUM_PRECODE_SYMS];
-        let mut items = [0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS];
+        let mut items = [0; MAX_ITEMS];
         // 5 eights: one literal, then 16 repeating it 4 times.
         let n = precode_items(&[8; 5], &mut freqs, &mut items);
         assert_eq!(items[..n], [8, 16 | 1 << 5]);
@@ -589,5 +1022,42 @@ mod tests {
         let n = precode_items(&[0; 10], &mut freqs, &mut items);
         assert_eq!(items[..n], [17 | 7 << 5]);
         assert_eq!(freqs[17], 1);
+    }
+
+    /// The items of every run alone and between others say its length, as shortly as they can.
+    #[test]
+    fn precode_items_say_the_lengths() {
+        let mut freqs = [0; NUM_PRECODE_SYMS];
+        let mut items = [0; MAX_ITEMS];
+        for (len, around) in [(0, 5), (7, 0), (7, 5)] {
+            for count in 0..=318 {
+                let mut lens = vec![around];
+                lens.extend([len].repeat(count));
+                lens.push(around);
+                let n = precode_items(&lens, &mut freqs, &mut items);
+                let mut said = Vec::new();
+                let mut counts = [0; NUM_PRECODE_SYMS];
+                for &item in &items[..n] {
+                    let extra = (item >> 5) as usize;
+                    counts[(item & 0x1f) as usize] += 1;
+                    match item & 0x1f {
+                        16 => said.extend([*said.last().expect("a length")].repeat(3 + extra)),
+                        17 => said.extend([0].repeat(3 + extra)),
+                        18 => said.extend([0].repeat(11 + extra)),
+                        len => said.push(len as u8),
+                    }
+                }
+                assert_eq!(said, lens);
+                assert_eq!(freqs, counts);
+                let shortest = match (len, count) {
+                    (0, _) => count / 138 + [count % 138, 1][usize::from(count % 138 > 2)],
+                    (_, 0) => 0,
+                    _ => {
+                        1 + (count - 1) / 6 + [(count - 1) % 6, 1][usize::from((count - 1) % 6 > 2)]
+                    }
+                };
+                assert_eq!(n, 2 + shortest, "{count} of {len}");
+            }
+        }
     }
 }

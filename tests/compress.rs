@@ -146,15 +146,32 @@ fn check_decodes(format: Format, z: &[u8], data: &[u8], what: &str) {
     assert!(zlib_out == data, "zlib, {what}");
 }
 
-fn round_trip(inputs: &[Vec<u8>], formats: &[Format]) {
-    for level in 0..=12 {
-        let mut c = Compressor::new(CompressionLevel::new(level).expect("level"));
+/// A compressor for each level, with its name.
+fn levels() -> Vec<(String, Compressor)> {
+    (0..=12)
+        .map(|level| {
+            let c = Compressor::new(CompressionLevel::new(level).expect("level"));
+            (format!("level {level}"), c)
+        })
+        .collect()
+}
+
+/// The experimental level 1.
+fn experimental() -> Vec<(String, Compressor)> {
+    #[cfg(not(feature = "fast-level1"))]
+    return Vec::new();
+    #[cfg(feature = "fast-level1")]
+    vec![(
+        "fast level 1".into(),
+        Compressor::try_new_fast().expect("memory"),
+    )]
+}
+
+fn round_trip(compressors: Vec<(String, Compressor)>, inputs: &[Vec<u8>], formats: &[Format]) {
+    for (name, mut c) in compressors {
         for (i, data) in inputs.iter().enumerate() {
             for &format in formats {
-                let what = format!(
-                    "level {level}, {format:?}, input {i} ({} bytes)",
-                    data.len()
-                );
+                let what = format!("{name}, {format:?}, input {i} ({} bytes)", data.len());
                 let mut out = vec![0; bound(format, data.len())];
                 let n = compress(&mut c, format, data, &mut out)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -178,7 +195,9 @@ fn round_trip(inputs: &[Vec<u8>], formats: &[Format]) {
 
 #[test]
 fn synthetic_round_trips() {
+    let compressors = levels().into_iter().chain(experimental()).collect();
     round_trip(
+        compressors,
         &synthetic_inputs(),
         &[Format::Deflate, Format::Zlib, Format::Gzip],
     );
@@ -212,6 +231,107 @@ fn switching_match_finder_layouts() {
     }
 }
 
+/// The experimental level 1's edges: chunk ends (every 4 KiB), lengths around them and around
+/// the longest input it takes, matches that run through several chunks, matches at the
+/// longest offset, incompressible chunks beside compressible ones, and candidates whose
+/// bytes differ though the hash table says they agree.
+#[cfg(feature = "fast-level1")]
+#[test]
+fn fast_level_1_edges() {
+    let mut rng = Rng(0x517C_C1B7_2722_0A95);
+    let noise = rng.bytes(65_536);
+    let mut inputs = Vec::new();
+    for len in [
+        51, 52, 53, 63, 64, 65, 4095, 4096, 4097, 4098, 4099, 4100, 8191, 8193, 12_288, 16_383,
+        16_384, 16_385, 20_481, 32_768, 61_441, 65_279, 65_280, 65_534, 65_535, 65_536,
+    ] {
+        inputs.push(vec![0; len]);
+        inputs.push(noise[..len].to_vec());
+        inputs.push(noise.iter().map(|b| b & 3).take(len).collect());
+        inputs.push(noise[..300].iter().copied().cycle().take(len).collect());
+    }
+    // Copies at offsets around the window's 32,768.
+    for offset in [32_766, 32_767, 32_768, 32_769] {
+        inputs.push(
+            noise[..offset]
+                .iter()
+                .copied()
+                .cycle()
+                .take(65_535)
+                .collect(),
+        );
+    }
+    // Chunks of noise, zeros and text by turns, so that blocks split at every chunk they can.
+    let text = words(&mut rng, 4096);
+    let mut data = Vec::new();
+    for i in 0..16 {
+        match i % 3 {
+            0 => data.extend(&noise[i * 4096..][..4096]),
+            1 => data.extend([0; 4096]),
+            _ => data.extend(&text),
+        }
+    }
+    data.truncate(65_535);
+    inputs.push(data);
+    // Four zeros hash to 0 with tag 0, as an empty table entry does, wherever they are.
+    let mut data = noise[..30_000].to_vec();
+    data[20_000..20_004].fill(0);
+    inputs.push(data);
+    round_trip(experimental(), &inputs, &[Format::Deflate]);
+}
+
+/// VCF lines of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of odd
+/// positions only made this three times as large as level 1 does.
+#[cfg(feature = "fast-level1")]
+#[test]
+fn fast_level_1_finds_genotypes() {
+    let mut rng = Rng(0x6A09_E667_F3BC_C908);
+    let mut data = Vec::new();
+    while data.len() < 65_000 {
+        let pos = 10_519_000 + rng.next() % 1000;
+        let count = rng.next() % 300;
+        data.extend(format!("chr22\t{pos}\t22:{pos}:G:T\tG\tT\t.\t.\tAC={count}\tGT").bytes());
+        for _ in 0..500 {
+            data.extend(match rng.next() % 300 {
+                0 => b"\t0|1",
+                1 => b"\t1|0",
+                _ => b"\t0|0",
+            });
+        }
+        data.push(b'\n');
+    }
+    data.truncate(65_000);
+    let mut out = vec![0; deflate_compress_bound(data.len())];
+    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut fast = Compressor::try_new_fast().expect("memory");
+    let [level_1, fast] = [&mut level_1, &mut fast]
+        .map(|c| compress(c, Format::Deflate, &data, &mut out).expect("room"));
+    assert!(
+        fast < level_1 * 5 / 4,
+        "{fast} bytes, and {level_1} at level 1"
+    );
+}
+
+/// Inputs over 65,535 bytes get the ordinary level 1 from the experimental one, whatever it
+/// compressed before.
+#[cfg(feature = "fast-level1")]
+#[test]
+fn fast_level_1_long_inputs() {
+    let text = words(&mut Rng(0x2545_F491_4F6C_DD1D), 200_000);
+    let mut fast = Compressor::try_new_fast().expect("memory");
+    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut out = [(); 2].map(|()| vec![0; deflate_compress_bound(text.len())]);
+    for len in [65_536, 1000, 200_000, 65_535, 131_072] {
+        let data = &text[..len];
+        let n = compress(&mut fast, Format::Deflate, data, &mut out[0]).expect("room");
+        check_decodes(Format::Deflate, &out[0][..n], data, "fast level 1");
+        if len > 65_535 {
+            let m = compress(&mut level_1, Format::Deflate, data, &mut out[1]).expect("room");
+            assert!(out[0][..n] == out[1][..m], "{len} bytes");
+        }
+    }
+}
+
 #[test]
 fn real_block_round_trips() {
     // The vectors repeat the same blocks in three formats; once each is enough.
@@ -221,7 +341,8 @@ fn real_block_round_trips() {
         .into_iter()
         .filter(|d| seen.insert(d.clone()))
         .collect();
-    round_trip(&inputs, &[Format::Deflate]);
+    let compressors = levels().into_iter().chain(experimental()).collect();
+    round_trip(compressors, &inputs, &[Format::Deflate]);
 }
 
 /// A buffer too small for the first of many stored blocks fails cleanly, however many
