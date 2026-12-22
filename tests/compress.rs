@@ -156,17 +156,15 @@ fn levels() -> Vec<(String, Compressor)> {
         .collect()
 }
 
-/// The experimental level 1, with each parse.
+/// The experimental level 1.
 fn experimental() -> Vec<(String, Compressor)> {
     #[cfg(not(feature = "fast-level1"))]
     return Vec::new();
     #[cfg(feature = "fast-level1")]
-    [zflate::FastParse::Greedy, zflate::FastParse::Lazy]
-        .map(|parse| {
-            let c = Compressor::try_new_fast(parse).expect("memory");
-            (format!("fast level 1, {parse:?}"), c)
-        })
-        .into()
+    vec![(
+        "fast level 1".into(),
+        Compressor::try_new_fast().expect("memory"),
+    )]
 }
 
 fn round_trip(compressors: Vec<(String, Compressor)>, inputs: &[Vec<u8>], formats: &[Format]) {
@@ -280,6 +278,58 @@ fn fast_level_1_edges() {
     data[20_000..20_004].fill(0);
     inputs.push(data);
     round_trip(experimental(), &inputs, &[Format::Deflate]);
+}
+
+/// VCF lines of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of odd
+/// positions only made this three times as large as level 1 does.
+#[cfg(feature = "fast-level1")]
+#[test]
+fn fast_level_1_finds_genotypes() {
+    let mut rng = Rng(0x6A09_E667_F3BC_C908);
+    let mut data = Vec::new();
+    while data.len() < 65_000 {
+        let pos = 10_519_000 + rng.next() % 1000;
+        let count = rng.next() % 300;
+        data.extend(format!("chr22\t{pos}\t22:{pos}:G:T\tG\tT\t.\t.\tAC={count}\tGT").bytes());
+        for _ in 0..500 {
+            data.extend(match rng.next() % 300 {
+                0 => b"\t0|1",
+                1 => b"\t1|0",
+                _ => b"\t0|0",
+            });
+        }
+        data.push(b'\n');
+    }
+    data.truncate(65_000);
+    let mut out = vec![0; deflate_compress_bound(data.len())];
+    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut fast = Compressor::try_new_fast().expect("memory");
+    let [level_1, fast] = [&mut level_1, &mut fast]
+        .map(|c| compress(c, Format::Deflate, &data, &mut out).expect("room"));
+    assert!(
+        fast < level_1 * 5 / 4,
+        "{fast} bytes, and {level_1} at level 1"
+    );
+}
+
+/// Inputs over 65,535 bytes get the ordinary level 1 from the experimental one, whatever it
+/// compressed before.
+#[cfg(feature = "fast-level1")]
+#[test]
+fn fast_level_1_long_inputs() {
+    let text = words(&mut Rng(0x2545_F491_4F6C_DD1D), 200_000);
+    let mut fast = Compressor::try_new_fast().expect("memory");
+    let mut level_1 = Compressor::new(CompressionLevel::new(1).expect("level"));
+    let mut out = [(); 2].map(|()| vec![0; deflate_compress_bound(text.len())]);
+    for len in [65_536, 1000, 200_000, 65_535, 131_072] {
+        let data = &text[..len];
+        let n = compress(&mut fast, Format::Deflate, data, &mut out[0]).expect("room");
+        check_decodes(Format::Deflate, &out[0][..n], data, "fast level 1");
+        if len > 65_535 {
+            let m = compress(&mut level_1, Format::Deflate, data, &mut out[1]).expect("room");
+            assert!(out[0][..n] == out[1][..m], "{len} bytes");
+        }
+    }
 }
 
 #[test]

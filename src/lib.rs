@@ -434,16 +434,6 @@ impl fmt::Debug for Compressor {
     }
 }
 
-/// How the experimental level 1 ([`Compressor::try_new_fast`]) chooses matches.
-#[cfg(feature = "fast-level1")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FastParse {
-    /// Take the match at each position, if there is one.
-    Greedy,
-    /// Take the next position's match instead if it is longer: slower, and smaller.
-    Lazy,
-}
-
 /// zlib's and gzip's headers and trailers.
 const ZLIB_OVERHEAD: usize = 2 + 4;
 const GZIP_HEADER: usize = 10;
@@ -473,17 +463,19 @@ impl Compressor {
         })
     }
 
-    /// Experimental: a faster level 1 for BAM data in inputs of up to 65,535 bytes, such as
-    /// BGZF blocks; longer ones get the ordinary level 1. It is fast with AVX2, and about as
-    /// fast as level 1 without. BCF and VCF are better served by the ordinary level 1. The
-    /// output is not level 1's, but is the same on every CPU.
+    /// Experimental: a faster level 1 for BAM, and for FASTA, FASTQ and SAM text, in inputs of
+    /// up to 65,535 bytes, such as BGZF blocks; longer ones get the ordinary level 1. With AVX2
+    /// it is more than twice as fast as level 1 on them. The output is smaller than level 1's
+    /// for long reads and larger for short ones. Without AVX2 it can be slower than level 1, and
+    /// BCF and VCF grow by 4–14%, so level 1 is the better choice there. The output is the same
+    /// on every CPU.
     ///
     /// # Errors
     ///
     /// [`AllocError`] if the system cannot allocate the tables.
     #[cfg(feature = "fast-level1")]
-    pub fn try_new_fast(parse: FastParse) -> Result<Self, AllocError> {
-        let deflater = Deflater::try_new_fast(parse == FastParse::Lazy).and_then(alloc::try_box);
+    pub fn try_new_fast() -> Result<Self, AllocError> {
+        let deflater = Deflater::try_new_fast().and_then(alloc::try_box);
         Ok(Self {
             level: CompressionLevel::new(1).expect("a level"),
             deflater: deflater.ok_or(AllocError)?,

@@ -36,6 +36,15 @@ impl<'a> BitWriter<'a> {
         self.bitcount += n;
     }
 
+    /// As [`add`](Self::add), for up to 63 bits.
+    #[cfg(feature = "fast-level1")]
+    #[inline(always)]
+    pub(super) fn add_long(&mut self, bits: u64, n: u32) {
+        debug_assert!(self.bitcount + n <= 63 && bits >> n == 0);
+        self.bitbuf |= bits << self.bitcount;
+        self.bitcount += n;
+    }
+
     /// Adds the low `n` bits of `bits`, whose other bits are 0, and writes the buffer's whole
     /// bytes, without the check that [`flush`](Self::flush) makes.
     ///

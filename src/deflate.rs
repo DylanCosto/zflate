@@ -123,10 +123,12 @@ impl Deflater {
 
     /// The experimental level 1, or `None` if its tables cannot be allocated.
     #[cfg(feature = "fast-level1")]
-    pub(crate) fn try_new_fast(lazy: bool) -> Option<Self> {
+    pub(crate) fn try_new_fast() -> Option<Self> {
         let mut deflater = Self::try_new(1)?;
-        let table = HashTable::try_new()?;
-        deflater.strategy = Strategy::FastShort(fast::Fast::try_new(lazy)?, table);
+        let Strategy::Fastest(table) = deflater.strategy else {
+            unreachable!("level 1's strategy")
+        };
+        deflater.strategy = Strategy::FastShort(fast::Fast::try_new()?, table);
         Some(deflater)
     }
 
