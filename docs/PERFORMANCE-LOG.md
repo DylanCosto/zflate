@@ -2,8 +2,8 @@
 
 *Written 2026-11-06 and updated with the first review's suggestions (§5.8), the long-read
 work (§5.9), a layout finding (§5.10), an attempt at 150% (§5.11), the second review's
-experiments (§5.12) and Apple silicon (§5.13, §5.14). It records what failed as well as what
-worked, with the numbers. Commit hashes in these documents refer to zflate's development history before its public release; the public repository starts from that code as one commit.*
+experiments (§5.12), Apple silicon (§5.13, §5.14) and an experimental branch-free decoder
+(§5.18). It records what failed as well as what worked, with the numbers. Commit hashes in these documents refer to zflate's development history before its public release; the public repository starts from that code as one commit.*
 
 ## 1. Summary
 
@@ -57,6 +57,8 @@ possible on long-read BAMs (ONT, PacBio HiFi).
 - **Apple silicon** (§5.13, M4 Pro): one block at a time 115–121% on long-read BAMs;
   `deflate_decompress_batch`, two blocks at once, 142–150% with the CRC check. On Arm
   the CRC32 is 7–17% ahead of libdeflate from 2 KiB up.
+- **An experimental branch-free decoder** (§5.18, i5-12600K) is 5–25% faster than this one on
+  BAM files. It is x86-64 only and off unless the `branchless` feature is on.
 - **Since done**: the compressor, all 13 levels (`COMPRESSOR-PLAN.md`), and pasta's switch
   from libdeflate to zflate for decompression, compression and CRC32, with the batch
   decoder in its multithreaded BGZF reader on Arm.
@@ -1019,6 +1021,64 @@ sums, with all-`0xff` and pseudorandom bytes; the suite passes in debug and rele
 with `force-portable`, and with Rust 1.91; `clippy -D warnings` is clean for x86-64 and for
 Arm (Linux and macOS, 1.91 and stable). The Arm versions were compiled but not run.
 
+### 5.18 An experimental branch-free decoder (x86-64)
+
+The usual loop has to predict whether a literal or a match comes next, and on BAM data it
+often can't. The `branchless` feature turns on a second decoder (`src/inflate/steps.rs`) in
+which most table entries take the same instructions: write two literal bytes, copy 32 bytes,
+advance. For literals the copy has no effect. The idea is from the zlib example of
+[Rattle](https://github.com/anthropics/rattle); the implementation is independent.
+
+- An entry is one or two literals, or a whole match of up to 31 bytes that does not overlap
+  itself, if its codewords fit in the 12-bit index. Longer matches take a second lookup, for
+  the offset, behind a branch.
+- An entry takes 4 bytes. The bits it consumes are in a byte array of their own, since the
+  next lookup waits for them.
+- It needs BMI2 and AVX2. Streams that inflate to more than 8 times their size go to the
+  ordinary decoder, and so does any stream that it can't decode, so results and error kinds
+  are the ordinary decoder's.
+- The tables add about 22 KB to a `Decompressor`, only with the feature on.
+
+**Results.** i5-12600K, one pinned performance core, Rust 1.98.0. Raw DEFLATE without the
+CRC, 10 MB windows of compressed data, `examples/compare.rs`. Each figure is the median of
+six runs of seven rounds: two runs each of builds with loops aligned to 16, 32 and 64 bytes.
+Every block's CRC32 was checked in a pass before the timed ones.
+
+| File | Ratio | Against the ordinary decoder | Range of the runs |
+|---|---:|---:|---:|
+| Illumina BAM | 5.7 | 114.9% | 112–118% |
+| ONT BAM | 2.5 | 109.8% | 107–113% |
+| ONT BAM, HG003, at 30% of the file | 2.3 | 125.1% | 95–127% |
+| ONT BAM, HG003, at 70% of the file | 2.5 | 117.2% | 114–119% |
+| ONT BAM, phased | 2.6 | 110.4% | 102–114% |
+| HiFi BAM | 3.4 | 107.8% | 105–110% |
+| HiFi BAM, HG004 | 3.9 | 104.6% | 104–107% |
+| HiFi BAM, HG002 chr20 | 3.7 | 105.2% | 103–106% |
+| VCF and BCF, five files | 10–32 | 99–100% | 91–101% |
+
+The VCF and BCF files go to the ordinary decoder, so their range is noise: some runs shared
+their core with other programs. The lowest runs of the HG003 file are of that kind too.
+
+**Tried on top of it, and not kept.** Single builds on the Illumina, HiFi and ONT tuning
+files, so differences of 1–2% are within layout noise.
+
+| Change | Result |
+|---|---|
+| Two BGZF blocks at once | 99–106% of the ordinary decoder, where one block at a time was 109–117% |
+| 11-bit index instead of 12 | 101–105% of the ordinary decoder |
+| Branch-free reading of the code lengths | no difference |
+| Prefetching the tables, or aligning them to cache lines | about 2% slower |
+| Doing each level's independent work between its writes and the next doubling | table building 2–8% slower |
+| Writing entries only, and the bits they take in one vector pass at the end | 2–4% slower |
+
+Two blocks at once gained at most 5% even on synthetic literals with nothing to mispredict,
+so mispredicted branches were not what kept two lanes from paying here (§5.6, §5.11).
+Reading the code lengths and building tables take 23–29% of the time on the HiFi and ONT
+tuning files.
+
+**Not done.** It has not been timed on AMD or server CPUs, nor run under AddressSanitizer or
+Miri. The differential, damaged-stream and guard-page tests pass with it.
+
 ## 6. Where zflate's lead comes from, and its limits
 
 - **Match-heavy data (x.bam-like BAM, BCF, VCF).** ~95% of decode time is Huffman decoding:
@@ -1069,7 +1129,8 @@ Arm (Linux and macOS, 1.91 and stable). The Arm versions were compiled but not r
 ## 8. Status and where things are
 
 - The Apple silicon work (§5.13) is in `main`.
-- Benchmarks: `benches/codec.rs`, `benches/crc32.rs`, `benches/adler32.rs`; profiling example
+- Benchmarks: `benches/codec.rs`, `benches/crc32.rs`, `benches/adler32.rs`;
+  `examples/compare.rs` for the experimental decoder (§5.18); profiling example
   `examples/profile.rs` (modes `zflate`, `libdeflate`, `zflate+crc`, `libdeflate+crc`,
   and `zflate-batch`, `zflate-batch+crc`, with `BATCH` blocks per call).
 - The code of the reverted experiments, the measurement scripts and the ISA-L comparison

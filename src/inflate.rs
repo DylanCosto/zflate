@@ -6,6 +6,8 @@
 
 mod batch;
 mod bits;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod steps;
 mod table;
 #[cfg(target_arch = "x86_64")]
 mod x86;

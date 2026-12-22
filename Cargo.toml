@@ -17,6 +17,10 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
 # Testing only: never dispatch to the BMI2 or SIMD builds, so that the portable code runs
 # on a CPU that has the features.
 force-portable = []
+# Experimental: decode with the branch-free x86-64 decoder.
+branchless = []
+# Testing only: use it for every stream, also where the ordinary decoder is faster.
+branchless-always = ["branchless"]
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
