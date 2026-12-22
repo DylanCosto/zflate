@@ -1141,14 +1141,18 @@ rest without a trace.
 
 ### 5.19 BGZF on several threads, and the README's figures (i5-12600K)
 
-2026-12-22, commit `a894611` of `feat/bgzf`, Rust 1.98.0, libdeflate 1.26, ISA-L 2.32.1, htslib
+2026-12-22, commit `c5ca641` of `feat/bgzf`, Rust 1.98.0, libdeflate 1.26, ISA-L 2.32.1, htslib
 1.24. A desktop in use, with files in `/dev/shm`; the one-core runs on CPU 8. The files are an ONT
 BAM (307 MB), a HiFi BAM (123 MB), an Illumina BAM, a GIAB BCF and a 1000 Genomes VCF.
 
-- Compression: `isal-race -n 7 -c libdeflate1,zflate1,isal1`, on 8 MB of each BAM. The speeds
-  against libdeflate's had a standard deviation of at most 0.031.
-- Decompression: `examples/compare`, 7 rounds.
-- Whole files: `examples/bgzf` and `bgzip -@`, in turns, the median of 9 runs (3 on one thread).
+Everything was run twice, and the README has the averages. The two runs were within 2.5% of each
+other, but for whole files on several threads, within 3%.
+
+- Compression: `isal-race -n 10 -c libdeflate1,zflate1,isal1`, on 8 MB of each BAM. The speeds
+  against libdeflate's had a standard deviation of at most 0.040.
+- Decompression: `examples/compare`, 9 rounds. An earlier run the same day had the BCF at 3.74
+  GiB/s against 3.51, not 4.39 against 4.07: its speed varies between runs, the ratio hardly.
+- Whole files: `examples/bgzf` and `bgzip -@`, in turns, the median of 11 runs (3 on one thread).
 
 **What made the threads faster than bgzip.** The first version took parts of 16 MiB, one after
 another: read, decompress on all threads, write. With 8 and 16 threads it took 1.4 times as long as

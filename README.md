@@ -5,7 +5,7 @@ A pure-Rust DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) codec, porte
 first: the BGZF blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
 - **Faster than libdeflate on BAM**, on one core of an i5-12600K: 1.4 times at decompression, and
-  2.4 to 2.9 times at compression level 1 ([speed](#speed)).
+  2.4 to 2.8 times at compression level 1 ([speed](#speed)).
 - **BGZF on every core**: the [`bgzf`](#bgzf-files) module reads and writes whole files, faster
   than `bgzip`.
 - **libdeflate's API**: whole buffers in, whole buffers out, at levels 0 to 12.
@@ -158,9 +158,9 @@ Compression at level 1, in BGZF blocks. libdeflate is 1.26 and ISA-L is 2.32.1:
 
 | | zflate | libdeflate | ISA-L | zflate's size against libdeflate's | against ISA-L's |
 |---|---:|---:|---:|---:|---:|
-| ONT BAM | **669 MiB/s** | 232 | 510 | 8% smaller | 9% smaller |
-| HiFi BAM | **711 MiB/s** | 267 | 557 | 11% smaller | 14% smaller |
-| Illumina BAM | **936 MiB/s** | 395 | 771 | 9% larger | 1% larger |
+| ONT BAM | **671 MiB/s** | 237 | 518 | 8% smaller | 9% smaller |
+| HiFi BAM | **718 MiB/s** | 270 | 562 | 11% smaller | 14% smaller |
+| Illumina BAM | **940 MiB/s** | 398 | 780 | 9% larger | 1% larger |
 
 ISA-L also has AVX-512 code, which this CPU cannot run, so this says nothing about a CPU with
 AVX-512.
@@ -170,10 +170,10 @@ Decompression of BGZF blocks:
 | | zflate | libdeflate | |
 |---|---:|---:|---:|
 | ONT BAM | **0.96 GiB/s** | 0.69 | 1.39× |
-| HiFi BAM | **1.15 GiB/s** | 0.81 | 1.41× |
-| Illumina BAM | **2.08 GiB/s** | 1.49 | 1.40× |
-| BCF | **3.74 GiB/s** | 3.51 | 1.07× |
-| Bgzipped VCF | **7.8 GiB/s** | 2.6 | 3.0× |
+| HiFi BAM | **1.14 GiB/s** | 0.82 | 1.39× |
+| Illumina BAM | **2.17 GiB/s** | 1.53 | 1.42× |
+| BCF | **4.39 GiB/s** | 4.07 | 1.08× |
+| Bgzipped VCF | **7.8 GiB/s** | 2.6 | 2.9× |
 
 ### Whole files
 
@@ -183,12 +183,12 @@ written to `/dev/null`.
 
 | | Threads | ONT: zflate | bgzip | HiFi: zflate | bgzip |
 |---|---:|---:|---:|---:|---:|
-| Decompression | 1 | **0.82** | 1.09 | **0.37** | 0.49 |
-| | 8 | **0.13** | 0.16 | **0.058** | 0.076 |
-| | 16 | **0.10** | 0.13 | **0.048** | 0.060 |
-| Compression, level 1 | 1 | **1.24** | 3.36 | **0.62** | 1.55 |
-| | 8 | **0.21** | 0.52 | **0.11** | 0.24 |
-| | 16 | **0.17** | 0.42 | **0.09** | 0.20 |
+| Decompression | 1 | **0.83** | 1.09 | **0.38** | 0.50 |
+| | 8 | **0.13** | 0.16 | **0.060** | 0.076 |
+| | 16 | **0.10** | 0.13 | **0.048** | 0.062 |
+| Compression, level 1 | 1 | **1.26** | 3.39 | **0.63** | 1.57 |
+| | 8 | **0.22** | 0.52 | **0.11** | 0.25 |
+| | 16 | **0.18** | 0.42 | **0.09** | 0.20 |
 
 The level 1 files were 8% (ONT) and 10% (HiFi) smaller than bgzip's. A disk slower than the
 decompression makes both take as long as the disk does.
