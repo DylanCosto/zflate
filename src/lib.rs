@@ -2,7 +2,7 @@
 //!
 //! The API follows libdeflate's: whole buffers in, whole buffers out, no streaming. That is what
 //! lets libdeflate skip the bookkeeping a streaming inflater needs, and it is all BGZF and CRAM
-//! need.
+//! need. [`bgzf`] adds BGZF's blocks to it, and threads to work on many at once.
 //!
 //! # Features
 //!
@@ -15,6 +15,7 @@
 
 mod adler32;
 mod alloc;
+pub mod bgzf;
 mod crc32;
 mod deflate;
 mod inflate;

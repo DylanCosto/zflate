@@ -6,6 +6,8 @@ blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
 - **libdeflate's API**: whole buffers in, whole buffers out, no streaming. That is all BGZF
   and CRAM need, and it spares the decoder a streaming inflater's bookkeeping.
+- **BGZF on every core**: the [`bgzf`](#bgzf) module finds, compresses and decompresses a
+  file's blocks, on as many threads as you give it.
 - **BGZF decompression** tuned for x86-64 and Apple silicon. The
   [performance log](docs/PERFORMANCE-LOG.md#515-x86-64-bgzf-comparison-with-libdeflate-127)
   compares seven inputs with libdeflate 1.27 on x86-64, including the cases where it wins.
@@ -54,6 +56,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   than aborting if the allocation fails.
 - `Decompressor::deflate_decompress_batch` takes several independent streams, such as a
   file's BGZF blocks. On 64-bit Arm it decodes two at a time.
+
+## BGZF
+
+The `bgzf` module, new in 1.2.0, reads and writes the blocks of BAM, BCF and bgzipped VCF files,
+on one thread or several. The threads are the standard library's.
+
+```rust
+use std::thread::available_parallelism;
+use zflate::{CompressionLevel, bgzf};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let threads = available_parallelism()?;
+    let data = bgzf::decompress(&std::fs::read("reads.bam")?, threads)?;
+    let file = bgzf::compress(&data, CompressionLevel::FASTEST, threads);
+    std::fs::write("again.bam", file)?;
+    Ok(())
+}
+```
+
+- `compress` and `decompress` take a whole file in memory. `ParallelCompressor` and
+  `ParallelDecompressor` take one a part at a time, for files that do not fit:
+  [`examples/bgzf.rs`](examples/bgzf.rs) does that.
+- `Block` and `compress_block` take one block, for a thread pool of your own.
+- The number of threads does not change the output. The CPU can, at [level 1](#levels).
+- It has no readers, writers, indexes or seeking. For those, and for the records in the files,
+  see [pasta](https://github.com/DylanCosto/pasta), which uses zflate.
+
+Speed in GB/s of uncompressed data, in memory and in parts of 16 MiB, on an i5-12600K (6 fast
+cores and 4 slow ones, 16 hardware threads):
+
+| Threads | Decompress ONT | Decompress HiFi | Compress ONT, level 1 | Compress HiFi, level 1 |
+|---:|---:|---:|---:|---:|
+| 1 | 0.96 | 1.16 | 0.61 | 0.70 |
+| 8 | 5.6 | 6.2 | 3.0 | 3.4 |
+| 16 | 7.7 | 7.8 | 3.9 | 4.0 |
+
+Runs on 16 threads differed by up to 20%. This leaves out reading and writing, which the module
+does not do. The example does them in turn with the work. On those files it compressed faster
+than htslib 1.24's `bgzip` on 1, 8 and 16 threads, and decompressed faster on one, but took
+about 1.4 times as long on 8 and 16.
 
 ## Features
 
