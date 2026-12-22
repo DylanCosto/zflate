@@ -80,6 +80,9 @@ pub struct Decompressor {
     tables_b: Option<Box<Tables>>,
     /// Each stream's result in the batch decoder, kept to reuse its allocation.
     batch_done: Vec<Option<Inflated>>,
+    /// The experimental decoder's tables, if the CPU can run it.
+    #[cfg(target_arch = "x86_64")]
+    steps: Option<Box<inflate::steps::Steps>>,
 }
 
 impl fmt::Debug for Decompressor {
@@ -130,7 +133,66 @@ impl Decompressor {
             tables: Tables::try_new().ok_or(AllocError)?,
             tables_b,
             batch_done: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            steps: if cfg!(feature = "branchless") && inflate::steps::available() {
+                Some(inflate::steps::Steps::try_new().ok_or(AllocError)?)
+            } else {
+                None
+            },
         })
+    }
+
+    /// Makes the experimental branch-free decoder's tables where the CPU can run it, without
+    /// the feature that turns it on, for comparing the two in one program.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`] if the system cannot allocate the tables.
+    #[doc(hidden)]
+    pub fn enable_branchless(&mut self) -> Result<(), AllocError> {
+        #[cfg(target_arch = "x86_64")]
+        if self.steps.is_none() && inflate::steps::available() {
+            self.steps = Some(inflate::steps::Steps::try_new().ok_or(AllocError)?);
+        }
+        Ok(())
+    }
+
+    /// [`Self::deflate_decompress`] by the experimental branch-free decoder, where its tables
+    /// are there: see [`Self::enable_branchless`].
+    #[doc(hidden)]
+    pub fn deflate_decompress_branchless(
+        &mut self,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, DecompressionError> {
+        Ok(self.inflate_branchless(data, out)?.written)
+    }
+
+    fn inflate_branchless(
+        &mut self,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<Inflated, DecompressionError> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(steps) = &mut self.steps
+            && inflate::steps::pays(data.len(), out.len())
+        {
+            // SAFETY: there are tables only where the decoder is available.
+            let done = unsafe { inflate::steps::inflate(&mut self.tables, steps, data, out) };
+            if let Some(done) = done {
+                return Ok(done);
+            }
+        }
+        // Given up on: the ordinary decoder gives the result, or the exact error.
+        inflate(&mut self.tables, data, out)
+    }
+
+    fn inflate(&mut self, data: &[u8], out: &mut [u8]) -> Result<Inflated, DecompressionError> {
+        if cfg!(feature = "branchless") {
+            self.inflate_branchless(data, out)
+        } else {
+            inflate(&mut self.tables, data, out)
+        }
     }
 
     /// Inflates raw DEFLATE data into `out`, returning the length written. Input after the
@@ -145,7 +207,7 @@ impl Decompressor {
         data: &[u8],
         out: &mut [u8],
     ) -> Result<usize, DecompressionError> {
-        Ok(inflate(&mut self.tables, data, out)?.written)
+        Ok(self.inflate(data, out)?.written)
     }
 
     /// Inflates each of `data`, independent raw DEFLATE streams, into the same-numbered
@@ -220,7 +282,7 @@ impl Decompressor {
         if header % 31 != 0 || cmf & 0xf != 8 || cmf >> 4 > 7 || flg & 0x20 != 0 {
             return Err(BadData);
         }
-        let Inflated { consumed, written } = inflate(&mut self.tables, body, out)?;
+        let Inflated { consumed, written } = self.inflate(body, out)?;
         let trailer = &data[2 + consumed..][..4];
         if adler32(1, &out[..written]).to_be_bytes() != *trailer {
             return Err(BadData);
@@ -278,7 +340,7 @@ impl Decompressor {
             }
         }
         let body = &data[pos..data.len() - GZIP_FOOTER];
-        let Inflated { consumed, written } = inflate(&mut self.tables, body, out)?;
+        let Inflated { consumed, written } = self.inflate(body, out)?;
         let footer = &data[pos + consumed..][..GZIP_FOOTER];
         if crc32(0, &out[..written]).to_le_bytes() != footer[..4]
             || (written as u32).to_le_bytes() != footer[4..]
