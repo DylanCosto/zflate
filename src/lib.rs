@@ -369,7 +369,7 @@ impl Decompressor {
 /// and 12 compresses the most.
 ///
 /// Each level compresses as libdeflate's does, to within about 0.05% in size, except levels
-/// 3 to 5, which search less deeply and take no 3-byte matches. On BAM, BCF, VCF and FASTA
+/// 2 to 5, which search less deeply and take no 3-byte matches. On BAM, BCF, VCF and FASTA
 /// files, level 5 is 21-77% faster than libdeflate's level 5, and its output is between 1%
 /// smaller and 1.5% larger. Other data can grow more (CRAM's gzip blocks of unaligned HiFi
 /// reads: 8.8%). Levels 3 and 4 give about libdeflate's size or less on BAM, but up to 3.4%

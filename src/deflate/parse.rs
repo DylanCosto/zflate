@@ -7,7 +7,7 @@ use crate::alloc::try_boxed_array;
 use super::{
     bitstream::BitWriter,
     block::{BlockCoder, Body, Freqs, Sequence},
-    matchfinder::{Chains, HashChains, HashTable, Match, SMALL_INPUT_MAX, TABLE_REQUIRED_BYTES},
+    matchfinder::{Chains, HashTable, Match, SMALL_INPUT_MAX, TABLE_REQUIRED_BYTES},
     split::{MIN_BLOCK_LENGTH, SplitStats},
     tables::{MAX_MATCH_LEN, MIN_MATCH_LEN, NUM_LITERALS, offset_slot},
 };
@@ -291,57 +291,6 @@ fn compress_fastest_inner<const SMALL: bool>(
     }
 }
 
-/// Level 2: the longest match on the hash chains, taken greedily.
-#[inline(never)]
-pub(super) fn compress_greedy<const SMALL: bool>(
-    chains: &mut HashChains,
-    ctx: &mut Ctx,
-    seqs: &mut Seqs,
-    params: SearchParams,
-    data: &[u8],
-    w: &mut BitWriter<'_>,
-) {
-    let end = data.len();
-    let mut pos = 0;
-    let mut max_len = MAX_MATCH_LEN;
-    let mut nice_len = params.nice_match_length.min(max_len);
-    let depth = params.max_search_depth;
-    let mut hashes = chains.reset::<SMALL, true>(data);
-    loop {
-        let start = pos;
-        let block_end = max_block_end(pos, end, SOFT_MAX_BLOCK_LENGTH);
-        ctx.split.reset();
-        let mut b = ctx.begin_block(seqs);
-        let min_len = calculate_min_match_len(&data[pos..block_end], depth);
-        while pos < block_end && b.num_seqs < SEQ_STORE_LENGTH && !b.should_end(start, pos, end) {
-            clamp_lens(&mut max_len, &mut nice_len, end - pos);
-            let m = chains.longest_match::<SMALL, true>(
-                &mut hashes,
-                data,
-                pos,
-                min_len - 1,
-                max_len,
-                nice_len,
-                depth,
-            );
-            // A 3-byte match far back costs about as much as its literals.
-            if m.len >= min_len && (m.len > MIN_MATCH_LEN || m.offset <= 4096) {
-                b.add_match::<true>(m);
-                chains.skip::<SMALL, true>(&mut hashes, data, pos + 1, m.len as usize - 1);
-                pos += m.len as usize;
-            } else {
-                b.literal::<true>(byte_at(data, pos));
-                pos += 1;
-            }
-        }
-        let counts = b.finish();
-        ctx.end_block(w, &data[start..pos], seqs, counts, pos == end);
-        if pos == end || w.overflowed() {
-            return;
-        }
-    }
-}
-
 /// Levels 3 to 9: before taking a match, look for a better one starting a byte later (and,
 /// with `LAZY2`, two bytes later), and take that instead, after the skipped literals, if
 /// it is longer by enough to pay for them and for any larger offset. Without `FIND3`, matches are
@@ -367,7 +316,7 @@ pub(super) fn compress_lazy<
     let depth = params.max_search_depth;
     // `skip_match` leaves out inserts that no search `depth` deep can reach.
     debug_assert!(params.lookahead_depth <= depth);
-    // Levels 3 and 4 search less deeply than libdeflate's shallowest lazy level. Its cap on the
+    // Levels 2 to 4 search less deeply than libdeflate's shallowest lazy level. Its cap on the
     // minimum length for such searches makes nearly random DNA 10% larger.
     let min_len_depth = depth.max(10);
     let shortest = if FIND3 {

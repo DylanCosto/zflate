@@ -36,9 +36,7 @@ enum Strategy {
     /// variants, and the same as [`Self::Fastest`] for the rest.
     #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     FastShort(fast::Fast, HashTable),
-    /// Level 2.
-    Greedy(HashChains),
-    /// Levels 3 to 5: lazy, but taking no 3-byte matches, and so keeping no 3-byte hash table. On
+    /// Levels 2 to 5: lazy, but taking no 3-byte matches, and so keeping no 3-byte hash table. On
     /// BAM and BCF, libdeflate's 3-byte matches (within 8 KiB, when the input's bytes are
     /// varied) cost more than they save; text gets a longer minimum anyway.
     Lazy4(HashChains),
@@ -92,7 +90,7 @@ impl Deflater {
         let (strategy, max_search_depth, nice_match_length) = match level {
             0 => (Strategy::Stored, 0, 0),
             1 => (Strategy::Fastest(HashTable::try_new()?), 0, 32),
-            2 => (Strategy::Greedy(HashChains::try_new()?), 6, 10),
+            2 => (Strategy::Lazy4(HashChains::try_new()?), 4, 30),
             3 => (Strategy::Lazy4(HashChains::try_new()?), 6, 30),
             4 => (Strategy::Lazy4(HashChains::try_new()?), 8, 48),
             5 => (Strategy::Lazy4(HashChains::try_new()?), 12, 48),
@@ -113,10 +111,10 @@ impl Deflater {
             params: SearchParams {
                 max_search_depth,
                 nice_match_length,
-                // libdeflate's look-ahead searches half as deep, but at levels 3 to 5 that
+                // libdeflate's look-ahead searches half as deep, but at levels 2 to 5 that
                 // costs more than it saves.
                 lookahead_depth: match level {
-                    3 => 1,
+                    2 | 3 => 1,
                     4 => 2,
                     5 => 3,
                     _ => max_search_depth >> 1,
@@ -169,12 +167,6 @@ impl Deflater {
                 parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
             }
             // Inputs up to 64 KiB, BGZF's, keep positions without a window to move.
-            Strategy::Greedy(chains) if data.len() <= SMALL_INPUT_MAX => {
-                parse::compress_greedy::<true>(chains, ctx, seqs(), params, data, &mut w);
-            }
-            Strategy::Greedy(chains) => {
-                parse::compress_greedy::<false>(chains, ctx, seqs(), params, data, &mut w);
-            }
             Strategy::Lazy4(chains) if data.len() <= SMALL_INPUT_MAX => {
                 parse::compress_lazy::<false, true, false, _>(
                     chains,

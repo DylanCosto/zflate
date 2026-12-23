@@ -438,11 +438,11 @@ fn stored_blocks_fail_cleanly_in_a_small_buffer() {
 /// larger: it gets 5%, and the same 0.2% for all together. The level 1 of other CPUs is
 /// checked on every CPU, to 1%.
 ///
-/// Levels 3 to 5 are the exceptions. Level 5 searches less deeply than libdeflate's and takes no 3-byte
+/// Levels 2 to 5 are the exceptions. Level 5 searches less deeply than libdeflate's and takes no 3-byte
 /// matches, for 23-26% more speed on real BAMs and 22-42% on other files, at -1% to +1.5%
 /// size on them. Small synthetic inputs, like the repetitive text here, can lose more; it
 /// gets 3%. Levels 3 and 4 do the same with shallower searches still: at most 0.1% larger on
-/// real BAMs, but 8% on that text, so they get 9%.
+/// real BAMs, but 8% on that text, so they get 9%. Level 2 is 3.5% larger on it, and gets 4%.
 #[test]
 fn sizes_track_libdeflate() {
     let mut inputs = vector_inputs();
@@ -467,6 +467,7 @@ fn sizes_track_libdeflate() {
         let (mut ours, mut theirs) = (0, 0);
         let (per_input, total) = match level {
             _ if fast => (1.05, 1.002),
+            2 => (1.04, 1.04),
             3 | 4 => (1.09, 1.08),
             5 => (1.03, 1.03),
             _ => (1.01, 1.002),

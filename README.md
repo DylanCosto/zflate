@@ -124,7 +124,7 @@ What level 1 costs in size depends on the data. In blocks of 65,280 bytes, on a 
 |---|---|---|
 | 0 | stored blocks | the same |
 | 1 | hash table, greedy | within 0.1%, slightly smaller; with AVX2, see below |
-| 2 | hash chains, greedy | within 0.05% |
+| 2 | hash chains, lazy, tuned for speed | −1.6% on Illumina BAM, −8% to −3% on BCF and VCF |
 | 3 | hash chains, lazy, tuned for speed | −1.3% to +0.1% on BAM, −8% to +2.2% on BCF and VCF |
 | 4 | hash chains, lazy, tuned for speed | −0.9% to +0.1% on BAM, −0.6% to +3.1% on BCF and VCF |
 | 5 | hash chains, lazy, tuned for speed | −1% to +1.5% on BAM, BCF and VCF |
