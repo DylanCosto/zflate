@@ -26,9 +26,6 @@ use self::{
     split::MIN_BLOCK_LENGTH,
 };
 
-/// Level 5's search depth, look-ahead depth and nice length.
-const LEVEL5: (u32, u32, u32) = (12, 3, 48);
-
 /// How a level compresses.
 enum Strategy {
     /// Level 0: stored blocks only.
@@ -39,9 +36,9 @@ enum Strategy {
     /// variants, and the same as [`Self::Fastest`] for the rest.
     #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     FastShort(fast::Fast, HashTable),
-    /// Levels 2 to 4.
+    /// Level 2.
     Greedy(HashChains),
-    /// Level 5: lazy, but taking no 3-byte matches, and so keeping no 3-byte hash table. On
+    /// Levels 3 to 5: lazy, but taking no 3-byte matches, and so keeping no 3-byte hash table. On
     /// BAM and BCF, libdeflate's 3-byte matches (within 8 KiB, when the input's bytes are
     /// varied) cost more than they save; text gets a longer minimum anyway.
     Lazy4(HashChains),
@@ -96,9 +93,9 @@ impl Deflater {
             0 => (Strategy::Stored, 0, 0),
             1 => (Strategy::Fastest(HashTable::try_new()?), 0, 32),
             2 => (Strategy::Greedy(HashChains::try_new()?), 6, 10),
-            3 => (Strategy::Greedy(HashChains::try_new()?), 12, 14),
-            4 => (Strategy::Greedy(HashChains::try_new()?), 16, 30),
-            5 => (Strategy::Lazy4(HashChains::try_new()?), LEVEL5.0, LEVEL5.2),
+            3 => (Strategy::Lazy4(HashChains::try_new()?), 6, 30),
+            4 => (Strategy::Lazy4(HashChains::try_new()?), 8, 48),
+            5 => (Strategy::Lazy4(HashChains::try_new()?), 12, 48),
             6 => (Strategy::Lazy(DeepChains::try_new()?), 35, 65),
             7 => (Strategy::Lazy(DeepChains::try_new()?), 100, 130),
             8 => (Strategy::Lazy2(DeepChains::try_new()?), 300, 258),
@@ -116,11 +113,13 @@ impl Deflater {
             params: SearchParams {
                 max_search_depth,
                 nice_match_length,
-                // libdeflate's look-ahead searches half as deep, but for level 5.
-                lookahead_depth: if level == 5 {
-                    LEVEL5.1
-                } else {
-                    max_search_depth >> 1
+                // libdeflate's look-ahead searches half as deep, but at levels 3 to 5 that
+                // costs more than it saves.
+                lookahead_depth: match level {
+                    3 => 1,
+                    4 => 2,
+                    5 => 3,
+                    _ => max_search_depth >> 1,
                 },
             },
             max_passthrough_size: if level == 0 {

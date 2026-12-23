@@ -124,7 +124,9 @@ What level 1 costs in size depends on the data. In blocks of 65,280 bytes, on a 
 |---|---|---|
 | 0 | stored blocks | the same |
 | 1 | hash table, greedy | within 0.1%, slightly smaller; with AVX2, see below |
-| 2–4 | hash chains, greedy | within 0.05% |
+| 2 | hash chains, greedy | within 0.05% |
+| 3 | hash chains, lazy, tuned for speed | −1.3% to +0.1% on BAM, −8% to +2.2% on BCF and VCF |
+| 4 | hash chains, lazy, tuned for speed | −0.9% to +0.1% on BAM, −0.6% to +3.1% on BCF and VCF |
 | 5 | hash chains, lazy, tuned for speed | −1% to +1.5% on BAM, BCF and VCF |
 | 6–9 | hash chains, lazy | within 0.05% |
 | 10–12 | near-optimal parsing | within 0.05% |
@@ -142,7 +144,10 @@ up to 65,535 bytes, such as BGZF blocks, unless they look like BCF or VCF. It ha
 **Level 5** searches less deeply than libdeflate's and takes no 3-byte matches: on BAM, BCF and
 VCF it is 1.2–1.8 times as fast as libdeflate's level 5, at about the same size. Other data
 can grow more: CRAM's gzip blocks from unaligned HiFi reads came out 8.8% larger than
-libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)).
+libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)). Levels 3 and 4 work the same
+way with shallower searches. On FASTA, and on FASTQ and SAM text of long reads, level 4 was
+1.4–2 times as fast as libdeflate's and 4–7% larger
+([results](docs/COMPRESSOR-PLAN.md#levels-3-and-4-parse-lazily-too)).
 
 **Levels 6–9** allocate 448 KiB of match tables per compressor on x86-64.
 

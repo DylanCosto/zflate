@@ -291,7 +291,7 @@ fn compress_fastest_inner<const SMALL: bool>(
     }
 }
 
-/// Levels 2 to 4: the longest match on the hash chains, taken greedily.
+/// Level 2: the longest match on the hash chains, taken greedily.
 #[inline(never)]
 pub(super) fn compress_greedy<const SMALL: bool>(
     chains: &mut HashChains,
@@ -342,7 +342,7 @@ pub(super) fn compress_greedy<const SMALL: bool>(
     }
 }
 
-/// Levels 5 to 9: before taking a match, look for a better one starting a byte later (and,
+/// Levels 3 to 9: before taking a match, look for a better one starting a byte later (and,
 /// with `LAZY2`, two bytes later), and take that instead, after the skipped literals, if
 /// it is longer by enough to pay for them and for any larger offset. Without `FIND3`, matches are
 /// at least 4 bytes long.
@@ -367,6 +367,9 @@ pub(super) fn compress_lazy<
     let depth = params.max_search_depth;
     // `skip_match` leaves out inserts that no search `depth` deep can reach.
     debug_assert!(params.lookahead_depth <= depth);
+    // Levels 3 and 4 search less deeply than libdeflate's shallowest lazy level. Its cap on the
+    // minimum length for such searches makes nearly random DNA 10% larger.
+    let min_len_depth = depth.max(10);
     let shortest = if FIND3 {
         MIN_MATCH_LEN
     } else {
@@ -379,12 +382,14 @@ pub(super) fn compress_lazy<
         let mut next_recalc_min_len = pos + (end - pos).min(10000);
         ctx.split.reset();
         let mut b = ctx.begin_block(seqs);
-        let mut min_len = calculate_min_match_len(&data[pos..block_end], depth).max(shortest);
+        let mut min_len =
+            calculate_min_match_len(&data[pos..block_end], min_len_depth).max(shortest);
         while pos < block_end && b.num_seqs < SEQ_STORE_LENGTH && !b.should_end(start, pos, end) {
             // Revisit the minimum length from the literals chosen, each time the block
             // doubles.
             if pos >= next_recalc_min_len {
-                min_len = recalculate_min_match_len(&b.ctx.coder.freqs, depth).max(shortest);
+                min_len =
+                    recalculate_min_match_len(&b.ctx.coder.freqs, min_len_depth).max(shortest);
                 next_recalc_min_len += (end - next_recalc_min_len).min(pos - start);
             }
             clamp_lens(&mut max_len, &mut nice_len, end - pos);

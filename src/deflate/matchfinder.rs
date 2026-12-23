@@ -1103,9 +1103,6 @@ impl BinaryTrees {
 mod tests {
     use super::*;
 
-    /// Level 5's search depth, the deepest any of its searches goes.
-    const DEPTH: u32 = 12;
-
     /// A short input: random bytes over a small alphabet, then `run` bytes that repeat the
     /// `period` bytes before them, then random bytes, the same pattern again, and more random
     /// bytes, so that later searches find positions inside the run. Returns the input and
@@ -1210,9 +1207,16 @@ mod tests {
         }
     }
 
-    /// Leaving out the inserts of a periodic match at level 5 changes no later search.
+    /// Leaving out the inserts of a periodic match at levels 3 to 5 changes no later search.
     #[test]
-    fn level_5_skips_only_inserts_that_cannot_matter() {
+    fn levels_3_to_5_skip_only_inserts_that_cannot_matter() {
+        // Each level's search depth, the deepest any of its searches goes, and its look-ahead's.
+        for (depth, lookahead) in [(6, 1), (8, 2), (12, 3)] {
+            check_skipped_inserts(depth, lookahead);
+        }
+    }
+
+    fn check_skipped_inserts(full_depth: u32, lookahead: u32) {
         let mut seed = 0x2545_F491_4F6C_DD1D;
         for period in [1, 2, 3, 4, 7, 13, 64, 129, 300] {
             for len in [31, 32, 40, 100, 200, 258] {
@@ -1231,13 +1235,13 @@ mod tests {
                     start + 1,
                     len - 1,
                     period as u32,
-                    DEPTH,
+                    full_depth,
                 );
-                // Every later position, searched as deep as level 5's search and as its
-                // look-ahead (3), in turn.
+                // Every later position, searched as deep as the level's search and as its
+                // look-ahead, in turn.
                 for pos in start + len..data.len() - 5 {
                     let max_len = (data.len() - pos).min(258) as u32;
-                    let depth = if pos % 2 == 0 { DEPTH } else { 3 };
+                    let depth = if pos % 2 == 0 { full_depth } else { lookahead };
                     let a = all.longest_match::<true, false>(
                         &mut all_hashes,
                         &data,
@@ -1259,7 +1263,7 @@ mod tests {
                     assert_eq!(
                         (a.len, a.offset),
                         (s.len, s.offset),
-                        "period {period}, length {len}, position {pos}"
+                        "depth {full_depth}, period {period}, length {len}, position {pos}"
                     );
                 }
             }

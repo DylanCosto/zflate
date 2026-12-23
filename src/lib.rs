@@ -368,11 +368,12 @@ impl Decompressor {
 /// A compression level, as libdeflate's: 0 stores the data uncompressed, 1 is the fastest,
 /// and 12 compresses the most.
 ///
-/// Each level compresses as libdeflate's does, to within about 0.05% in size, except level
-/// 5, which searches less deeply and takes no 3-byte matches: on BAM, BCF, VCF and FASTA
-/// files it is 21-77% faster than libdeflate's level 5, and its output is between 1% smaller
-/// and 1.5% larger. Other data can grow more (CRAM's gzip blocks of unaligned HiFi reads:
-/// 8.8%).
+/// Each level compresses as libdeflate's does, to within about 0.05% in size, except levels
+/// 3 to 5, which search less deeply and take no 3-byte matches. On BAM, BCF, VCF and FASTA
+/// files, level 5 is 21-77% faster than libdeflate's level 5, and its output is between 1%
+/// smaller and 1.5% larger. Other data can grow more (CRAM's gzip blocks of unaligned HiFi
+/// reads: 8.8%). Levels 3 and 4 give about libdeflate's size or less on BAM, but up to 3.4%
+/// and 6.9% more on FASTA, and on FASTQ and SAM text of long reads.
 ///
 /// Level 1 depends on the CPU. On x86-64 with AVX2 it has a faster parser for inputs of up to
 /// 65,535 bytes that do not look like BCF or VCF, so **the compressed bytes differ between
