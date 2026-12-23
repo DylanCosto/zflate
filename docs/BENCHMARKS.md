@@ -1,5 +1,77 @@
 # Benchmarks
 
+## zflate 1.2.0 against other codecs, x86-64 with AVX2
+
+Measured on an Intel CPU with AVX2 and without AVX-512, on public files: Nanopore (ONT), PacBio HiFi and
+Illumina BAMs, a BCF and a bgzipped VCF of one sample, and a BCF and a bgzipped VCF of the 1000 Genomes
+Project's many samples. The others are libdeflate 1.27.1, ISA-L 2.32.1, zlib-ng 2.3.3 and zlib-rs 0.6.10.
+The figures are from shortly before 1.2.0: a later change to how the decoder is chosen costs BCF and the
+VCF of a cohort up to 3% at decompression.
+
+### One core
+
+Compression at level 1, in blocks of 64 KiB as BGZF's, in MiB/s. The fastest is in bold:
+
+| | zflate | libdeflate | ISA-L | zlib-ng | zlib-rs | zflate's size against libdeflate's | against ISA-L's |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Nanopore BAM | **639** | 225 | 503 | 283 | 268 | 7.3% smaller | 8.7% smaller |
+| HiFi BAM | **717** | 266 | 544 | 355 | 331 | 11.6% smaller | 13.9% smaller |
+| Illumina BAM | **981** | 434 | 858 | 586 | 536 | 8.7% larger | 0.2% smaller |
+| BCF, one sample | 1154 | 795 | **1422** | 1127 | 989 | 5.6% smaller | 6.7% smaller |
+| VCF, one sample | 1183 | 777 | **1828** | 1135 | 977 | 17.8% smaller | 12.1% smaller |
+| BCF, cohort | 1288 | 477 | **1754** | 1515 | 1102 | 0.4% larger | 9.5% smaller |
+| VCF, cohort | 1761 | 926 | **2478** | 1737 | 1254 | 6.6% smaller | 16.3% smaller |
+| A program's source | 387 | 287 | **555** | 324 | 286 | 1.9% larger | 4.3% smaller |
+
+ISA-L also has AVX-512 code, which this CPU cannot run, so this says nothing about a CPU with
+AVX-512.
+
+Decompression of BGZF blocks, in GiB/s:
+
+| | zflate | libdeflate | ISA-L | zlib-ng | zlib-rs |
+|---|---:|---:|---:|---:|---:|
+| Nanopore BAM | **1.01** | 0.85 | 0.69 | 0.45 | 0.45 |
+| HiFi BAM | **1.15** | 1.02 | 0.77 | 0.51 | 0.49 |
+| Illumina BAM | **2.38** | 2.04 | 1.50 | 1.17 | 0.93 |
+| Nanopore BAM, by zflate at level 1 | **0.96** | 0.86 | 0.67 | 0.37 | 0.44 |
+| HiFi BAM, by zflate at level 1 | **1.15** | 1.03 | 0.78 | 0.41 | 0.48 |
+| BCF, one sample | **4.40** | 3.61 | 2.46 | 2.59 | 2.09 |
+| VCF, one sample | 4.94 | **4.95** | 4.02 | 3.27 | 2.64 |
+| BCF, cohort | **4.65** | 3.58 | 2.07 | 2.67 | 2.19 |
+| VCF, cohort | **7.36** | 4.96 | 3.73 | 4.88 | 1.88 |
+
+These speeds leave out the CRC.
+
+### Every level against libdeflate
+
+zflate's speed as a multiple of libdeflate 1.27.1's at the same level, and its size against
+libdeflate's, on a CPU with AVX2:
+
+| Level | Nanopore BAM | HiFi BAM | Illumina BAM | BCF | VCF | Source text |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 2.83×, −7.3% | 2.70×, −11.6% | 2.26×, +8.7% | 1.45×, −5.6% | 1.52×, −17.8% | 1.35×, +1.9% |
+| 2 | 1.53×, −0.5% | 1.52×, −10.0% | 1.01×, −1.6% | 1.22×, −3.5% | 1.24×, −8.2% | 0.96×, −2.2% |
+| 3 | 1.58×, −0.1% | 1.62×, −9.0% | 1.07×, −0.6% | 1.33×, −2.4% | 1.30×, −7.7% | 1.07×, −1.0% |
+| 4 | 1.06×, −3.9% | 1.20×, −9.1% | 1.13×, −0.4% | 1.37×, +3.3% | 1.29×, +1.5% | 1.02×, −0.8% |
+| 5 | 1.16×, −3.5% | 1.18×, −8.8% | 1.26×, +1.0% | 1.51×, +1.5% | 1.47×, +1.4% | 1.11×, +0.6% |
+| 6 | 1.06×, −3.6% | 1.12×, −8.7% | 1.12×, +0.4% | 1.35×, −0.8% | 1.35×, −0.2% | 1.08×, −0.1% |
+| 7 | 1.00×, −3.3% | 1.10×, −8.5% | 0.98×, −0.3% | 0.94×, −1.1% | 0.92×, −0.4% | 0.91×, −0.6% |
+| 8 | 1.00×, −2.9% | 1.08×, −8.3% | 0.99×, −0.2% | 0.94×, −1.1% | 0.94×, −0.4% | 0.97×, −0.6% |
+| 9 | 0.96×, −2.8% | 1.06×, −8.2% | 0.98×, −0.2% | 0.88×, −1.1% | 0.89×, −0.4% | 0.92×, −0.6% |
+| 10 | 0.94×, 0.0% | 0.92×, 0.0% | 0.91×, 0.0% | 0.90×, 0.0% | 0.89×, 0.0% | 0.91×, 0.0% |
+| 11 | 0.96×, 0.0% | 0.93×, 0.0% | 0.93×, 0.0% | 0.87×, 0.0% | 0.86×, 0.0% | 0.90×, 0.0% |
+| 12 | 0.93×, 0.0% | 0.90×, 0.0% | 0.91×, 0.0% | 0.82×, 0.0% | 0.80×, 0.0% | 0.84×, 0.0% |
+
+### Other CPUs
+
+- On an AMD CPU, a tester reports an earlier zflate's level 1 at about 3 times the speed of libdeflate on
+  two PacBio and Nanopore BAMs, with output about 3% smaller, and decompression at about 1.4
+  times. The version of libdeflate was not reported.
+- The rest of this page is from another Intel CPU and an Apple one. Most of it is older than the
+  branch-free decoder and the new levels 1 to 9, and against older versions of libdeflate.
+
+## Earlier versions, against libdeflate 1.26
+
 zflate against libdeflate 1.26, one core, on the BGZF blocks of public files: GIAB samples
 (Illumina, PacBio HiFi and ONT BAMs), 1000 Genomes, cohort BCFs, and non-human genomes. Each
 percentage is zflate's speed (or size) as a share of libdeflate's on the same blocks, in the
