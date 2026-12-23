@@ -37,7 +37,7 @@ enum State {
 impl<'s> Stream<'s> {
     fn new(t: &mut Tables, data: &'s [u8], out: &'s mut [u8]) -> Self {
         // As `inflate` decides, once per stream.
-        let pairs = pairs_pay(data.len(), out.len());
+        let pairs = compresses_little(t, data, out.len());
         if pairs != t.pairs {
             t.static_loaded = false;
             t.pairs = pairs;

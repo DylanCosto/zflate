@@ -45,7 +45,9 @@ pub(crate) struct Tables {
     litlen_bits: u32,
     /// `litlen` and `offset` hold the static codes' tables.
     static_loaded: bool,
-    /// Whether to add [`PAIR`] entries to the literal/length tables; see [`pairs_pay`].
+    /// The first block's header, where [`compresses_little`] has read it into `lens` already.
+    first_header: Option<ReadHeader>,
+    /// Whether to add [`PAIR`] entries to the literal/length tables; see [`compresses_little`].
     pairs: bool,
 }
 
@@ -61,9 +63,21 @@ impl Tables {
             sorted: [0; NUM_LITLEN_SYMS],
             litlen_bits: 0,
             static_loaded: false,
+            first_header: None,
             pairs: false,
         })
     }
+}
+
+/// A dynamic block's header that [`read_code_lengths`] has read: how many literal/length and
+/// offset code lengths it holds, and the input's state after it.
+#[derive(Clone, Copy, Debug)]
+struct ReadHeader {
+    num_litlen: usize,
+    num_offset: usize,
+    pos: usize,
+    buf: u64,
+    left: u32,
 }
 
 /// What an inflation produced.
@@ -75,15 +89,14 @@ pub(crate) struct Inflated {
     pub(crate) written: usize,
 }
 
-/// Inflates the DEFLATE stream at the start of `data` into `out`.
+/// Inflates the DEFLATE stream at the start of `data` into `out`, with literal pairs if
+/// `pairs`, which only affects the speed: see [`compresses_little`].
 pub(crate) fn inflate(
     t: &mut Tables,
     data: &[u8],
     out: &mut [u8],
+    pairs: bool,
 ) -> Result<Inflated, DecompressionError> {
-    // Decided here, once per call, rather than in the decoder: code added to the decoder's
-    // hot function costs more than this saves.
-    let pairs = pairs_pay(data.len(), out.len());
     if pairs != t.pairs {
         // The static codes' tables were built for the other choice: with pairs, they could
         // fail where libdeflate's error differs, without the retry below.
@@ -801,19 +814,95 @@ unsafe fn push_literal<const PAIRS: bool>(dst: *mut u8, entry: u32) -> *mut u8 {
     }
 }
 
-/// Whether literal pairs are worth building for a stream of `compressed` bytes that
-/// inflates to about `inflated`.
+/// Whether the stream at the start of `data` compresses so little that costlier tables pay:
+/// literal pairs, or those of the branch-free decoder.
 ///
 /// Building pairs costs a few thousand cycles per table and saves a lookup each time one
 /// is decoded, so it pays where each table decodes many symbols: data that compresses
 /// poorly, like long reads' qualities and tags, rather than highly compressible data like
-/// BCF and VCF, whose tables each cover few symbols. Compressed bits per output byte is
-/// known before decoding; the cut-off sits between the two kinds (about 2-5:1 against
-/// 12:1 and more). `inflated` is the output buffer's size, exact for BGZF; a larger buffer
-/// only makes pairs less likely.
-fn pairs_pay(compressed: usize, inflated: usize) -> bool {
-    compressed.saturating_mul(PAIRS_MAX_RATIO) >= inflated
+/// BCF and VCF, whose tables each cover few symbols. The cut-off sits between the two kinds
+/// (about 2-5:1 against 12:1 and more).
+///
+/// `room` is the output buffer's size, at least what the stream inflates to unless it fails.
+/// Where that is few bytes for the input, it settles the question. Where it is many, the
+/// buffer may just be larger than the output, so the first block's codes decide. Asked once
+/// per call, not in the decoder: code added to its hot function costs more than this saves.
+///
+/// The header it reads is kept for the decoder, so `t` must next decode this stream.
+pub(crate) fn compresses_little(t: &mut Tables, data: &[u8], room: usize) -> bool {
+    t.first_header = None;
+    data.len().saturating_mul(PAIRS_MAX_RATIO) >= room || first_block_compresses_little(t, data)
 }
+
+/// [`compresses_little`] by the code lengths of the first block, if it has its own codes. A
+/// codeword of `n` bits is best for a symbol that comes up once in 2^n, so the lengths tell
+/// how often each symbol comes up, and so the bits taken and bytes written by the average one.
+fn first_block_compresses_little(t: &mut Tables, data: &[u8]) -> bool {
+    let mut bits = Bits::new(data);
+    if bits.refill().is_err() || (bits.buf() >> 1) & 3 != 2 {
+        return false;
+    }
+    let Ok((num_litlen, num_offset)) = read_code_lengths(t, &mut bits) else {
+        return false;
+    };
+    let (_, pos, buf, left) = bits.fast_state();
+    if pos < data.len() {
+        t.first_header = Some(ReadHeader {
+            num_litlen,
+            num_offset,
+            pos,
+            buf,
+            left,
+        });
+    }
+    let (litlen, rest) = t.lens.split_at(num_litlen);
+    let (literals, lengths) = litlen.split_at(256);
+
+    // Every codeword of a length counts the same, so count the literals of each length first.
+    let mut taken = 0;
+    let mut written = 0;
+    let mut counts = [[0u32; 16]; 4];
+    for four in literals.as_chunks::<4>().0 {
+        for (count, len) in counts.iter_mut().zip(four) {
+            count[usize::from(len & 15)] += 1;
+        }
+    }
+    for len in 1..16 {
+        let all = FREQUENCY[len] * counts.iter().map(|c| c[len]).sum::<u32>();
+        taken += all * len as u32;
+        written += all;
+    }
+    let mut matches = 0;
+    // The first is the end of the block.
+    for (&len, &result) in lengths.iter().zip(&LITLEN_RESULTS[256..]).skip(1) {
+        let (base, extra) = (result >> 16, result & 0xff);
+        let frequency = FREQUENCY[usize::from(len & 15)];
+        taken += frequency * (u32::from(len) + extra);
+        written += frequency * (base + (1 << extra) / 2);
+        matches += frequency;
+    }
+    let mut offsets = 0;
+    let mut offsets_taken = 0;
+    for (&len, &result) in rest[..num_offset].iter().zip(&OFFSET_RESULTS) {
+        let frequency = FREQUENCY[usize::from(len & 15)];
+        offsets += frequency;
+        offsets_taken += frequency * (u32::from(len) + (result & 0xff));
+    }
+    let taken = u64::from(taken)
+        + u64::from(matches) * u64::from(offsets_taken) / u64::from(offsets.max(1));
+    taken * PAIRS_MAX_RATIO as u64 >= u64::from(written) * 8
+}
+
+/// How often a codeword of each length comes up, in 2^15 symbols.
+static FREQUENCY: [u32; 16] = {
+    let mut frequency = [0; 16];
+    let mut len = 1;
+    while len < 16 {
+        frequency[len] = 1 << (MAX_CODEWORD_LEN - len as u32);
+        len += 1;
+    }
+    frequency
+};
 
 /// The compression ratio above which literal pairs are not built. Arm's cores build tables
 /// faster relative to decoding, so pairs pay to a higher ratio there: 16 was 3-4% faster
@@ -855,6 +944,10 @@ fn read_code_lengths(
     t: &mut Tables,
     bits: &mut Bits<'_>,
 ) -> Result<(usize, usize), DecompressionError> {
+    if let Some(h) = t.first_header.take() {
+        bits.set_fast_state(h.pos, h.buf, h.left);
+        return Ok((h.num_litlen, h.num_offset));
+    }
     #[cfg(target_arch = "x86_64")]
     if !cfg!(feature = "force-portable") && is_x86_feature_detected!("bmi2") {
         // SAFETY: the CPU has BMI2.
@@ -1043,7 +1136,7 @@ mod tests {
                     let (mut x, mut y) = (vec![0; len + 64], vec![0; len + 64]);
                     // SAFETY: without BMI2, nothing is required.
                     let rx = unsafe { inflate_body::<false>(&mut a, &input, &mut x) };
-                    let ry = inflate(&mut b, &input, &mut y);
+                    let ry = inflate(&mut b, &input, &mut y, true);
                     assert_eq!(rx, ry, "level {level} len {len} trial {trial}");
                     if let Ok(r) = rx {
                         assert!(
@@ -1052,6 +1145,48 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// With far too much room, the first block's codes tell data that compresses little from
+    /// data that compresses well, and the header read for that is not read again.
+    #[test]
+    fn the_first_block_tells_how_well_data_compresses() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let noise: Vec<u8> = (0..65_536).map(|_| b"ACGT"[next() as usize % 4]).collect();
+        let table: Vec<u8> = (0..4000)
+            .flat_map(|_| match next() % 20 {
+                0 => *b"A\tG\t.\tPASS\t.\t0/1\n",
+                _ => *b"A\tG\t.\tPASS\t.\t0/0\n",
+            })
+            .collect();
+        let mut t = Tables::try_new().unwrap();
+        for level in [1, 6, 9, 12] {
+            let mut c =
+                libdeflater::Compressor::new(libdeflater::CompressionLvl::new(level).unwrap());
+            for (data, little) in [(&noise, true), (&table, false)] {
+                let mut z = vec![0; c.deflate_compress_bound(data.len())];
+                let n = c.deflate_compress(data, &mut z).unwrap();
+                let ratio = data.len() / n;
+                assert_eq!(ratio <= PAIRS_MAX_RATIO, little, "level {level}: {ratio}:1");
+                let mut out = vec![0; 1 << 20];
+                assert_eq!(
+                    compresses_little(&mut t, &z[..n], out.len()),
+                    little,
+                    "level {level}: {ratio}:1"
+                );
+                assert!(t.first_header.is_some(), "level {level}");
+                let done = inflate(&mut t, &z[..n], &mut out, little).unwrap();
+                assert!(t.first_header.is_none(), "level {level}");
+                assert_eq!((done.consumed, done.written), (n, data.len()));
+                assert!(out[..data.len()] == data[..], "level {level}: output");
             }
         }
     }

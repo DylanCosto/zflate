@@ -138,13 +138,20 @@ fn round_trips_every_level_and_format() {
                 );
                 assert!(out == data, "{ctx}: wrong output");
 
-                let mut roomy = vec![0xaa; data.len() + 100];
-                assert_eq!(
-                    zflate(&mut d, format, &z, &mut roomy),
-                    Ok(data.len()),
-                    "{ctx}: roomy"
-                );
-                assert!(roomy[..data.len()] == data, "{ctx}: roomy: wrong output");
+                // A little more room than the data takes, and so much that it could be of a
+                // highly compressible stream, for which other tables are built.
+                for more in [100, 20 * z.len()] {
+                    let mut roomy = vec![0xaa; data.len() + more];
+                    assert_eq!(
+                        zflate(&mut d, format, &z, &mut roomy),
+                        Ok(data.len()),
+                        "{ctx}: {more} bytes more room"
+                    );
+                    assert!(
+                        roomy[..data.len()] == data,
+                        "{ctx}: {more} bytes more room: wrong output"
+                    );
+                }
 
                 if let Some(short) = data.len().checked_sub(1) {
                     let mut out = vec![0; short];
@@ -197,8 +204,10 @@ fn agrees_on_damaged_input() {
                             }
                         }
                     }
-                    let mut a = vec![0; data.len() + 64];
-                    let mut b = vec![0; data.len() + 64];
+                    // Every other time, room for a highly compressible stream.
+                    let room = data.len() + if trial % 2 == 0 { 64 } else { 20 * z.len() };
+                    let mut a = vec![0; room];
+                    let mut b = vec![0; room];
                     let ra = zflate(&mut d, format, &bad, &mut a);
                     let rb = libdeflate(&mut l, format, &bad, &mut b);
                     let same = match (ra, rb) {
