@@ -44,7 +44,7 @@ pub use crate::crc32::crc32;
 pub use crate::crc32::implementations as crc32_implementations;
 use crate::{
     deflate::Deflater,
-    inflate::{Inflated, Tables, inflate, inflate_batch},
+    inflate::{Inflated, Tables, compresses_little, inflate, inflate_batch},
 };
 
 /// Why a decompression failed, as libdeflate reports it.
@@ -187,9 +187,11 @@ impl Decompressor {
         data: &[u8],
         out: &mut [u8],
     ) -> Result<Inflated, DecompressionError> {
+        let little = compresses_little(&mut self.tables, data, out.len());
+        // Its tables, like literal pairs, need data with many symbols to each table.
         #[cfg(target_arch = "x86_64")]
         if let Some(steps) = &mut self.steps
-            && inflate::steps::pays(data.len(), out.len())
+            && (little || cfg!(feature = "branchless-always"))
         {
             // SAFETY: there are tables only where the decoder is available.
             let done = unsafe { inflate::steps::inflate(&mut self.tables, steps, data, out) };
@@ -198,14 +200,15 @@ impl Decompressor {
             }
         }
         // Given up on: the ordinary decoder gives the result, or the exact error.
-        inflate(&mut self.tables, data, out)
+        inflate(&mut self.tables, data, out, little)
     }
 
     fn inflate(&mut self, data: &[u8], out: &mut [u8]) -> Result<Inflated, DecompressionError> {
         if cfg!(feature = "branchless") {
             self.inflate_branchless(data, out)
         } else {
-            inflate(&mut self.tables, data, out)
+            let little = compresses_little(&mut self.tables, data, out.len());
+            inflate(&mut self.tables, data, out, little)
         }
     }
 

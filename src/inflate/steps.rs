@@ -190,13 +190,6 @@ pub(crate) fn available() -> bool {
         && is_x86_feature_detected!("avx2")
 }
 
-/// Whether this decoder is the faster one for a stream of `compressed` bytes that inflates to
-/// about `inflated`. Its tables cost more to build than plain ones, so as with literal pairs,
-/// they need data that compresses little, which has many symbols to each table.
-pub(crate) fn pays(compressed: usize, inflated: usize) -> bool {
-    cfg!(feature = "branchless-always") || super::pairs_pay(compressed, inflated)
-}
-
 /// Inflates the stream at the start of `data`, or gives up on it.
 ///
 /// # Safety

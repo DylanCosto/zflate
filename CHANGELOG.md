@@ -7,6 +7,9 @@
   HiFi reads. On long-read BAM written by htslib it is 1.04 to 1.05 times as fast. The decoder's tables
   are now built with vectors, and blocks that are nearly all literals have a loop of their own. A
   `Decompressor` takes about 50 KB more memory there.
+- An output buffer larger than the decompressed data no longer slows decompression down. The decoder was
+  chosen by the buffer's size alone. With a buffer far too large, BAM is now decompressed 1.2 to 1.6
+  times as fast, and VCF of one sample 1.9 times.
 - Level 1 has a parser of its own for BCF and VCF, or text with as many separators, on x86-64 CPUs with
   AVX2 and for inputs up to 65,535 bytes. Against 1.1.0's level 1:
   - Files of one sample are 1.6 to 1.8 times as fast, and 5% (BCF) and 17% (VCF) smaller.
