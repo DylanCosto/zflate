@@ -10,6 +10,9 @@
 //! stream, no room, an incomplete literal/length code) it answers `None`, and the caller
 //! decodes the stream again with the ordinary decoder, which then decides the result.
 
+mod build;
+
+use self::build::Sorted;
 use super::bits::{Bits, CONSUMABLE, mask};
 use super::table::{
     self, EXCEPTIONAL, LITLEN_RESULTS, MAX_CODEWORD_LEN, NUM_LITLEN_SYMS, NUM_OFFSET_SYMS,
@@ -21,8 +24,9 @@ use super::{
 };
 use crate::alloc::try_box;
 
-/// The most bits that index the main table.
+/// The most bits that index the main table, and the fewest.
 const MAX_BITS: u32 = 12;
+const LEAST_BITS: u32 = 9;
 const MAX_ENTRIES: usize = 1 << MAX_BITS;
 
 /// In [`Steps::totals`]: with a length's total bits added, a length whose offset is looked
@@ -36,16 +40,18 @@ const MAX_RUN: usize = 31;
 /// The bytes a step copies.
 const COPY: usize = 32;
 
-/// How far back a literal step copies from, to no effect: clear of the last few stores, which
-/// the load would otherwise have to wait for.
-const AWAY: usize = 128;
+/// How far ahead a literal step copies from, to no effect: past what the last few steps wrote.
+/// The load would have to wait for stores that it overlaps.
+const AHEAD: usize = 64;
 
 /// The most output one whole step writes past where it starts.
 const STEP_SLACK: usize = 2 + COPY;
+const _: () = assert!(AHEAD >= COPY && FAST_WRITTEN >= 2 * STEP_SLACK);
 
-/// The most output one iteration of the fast loop writes past where it starts: two whole
-/// steps. A match looked up in two parts checks its own room.
-const FAST_WRITTEN: usize = 2 * STEP_SLACK;
+/// The room in the output that one iteration of the fast loop needs from where it starts: two
+/// whole steps, the second of which may copy from ahead. A match looked up in two parts checks
+/// its own room.
+const FAST_WRITTEN: usize = 2 + MAX_RUN + 2 + AHEAD + COPY;
 
 /// The most input one iteration reads past where it starts: one refill.
 const FAST_READ: usize = 8;
@@ -64,25 +70,33 @@ const _: () = assert!(SPLIT_BITS <= CONSUMABLE && 64 - SPLIT_BITS >= MAX_BITS);
 /// - bits 0-15: two literals, of which it writes the first [`count`](Self::count). In a
 ///   [`SPLIT`] entry, the length's base.
 /// - bits 16-20: the offset's symbol, or [`NO_OFFSET`].
-/// - bits 21-25: the bytes to copy.
-/// - bits 26-27: how many literals.
-/// - bits 28-31: the bits of the codewords, which the extra bits follow.
+/// - bits 21-22: how many literals.
+/// - bits 23-26: the bits of the codewords, which the extra bits follow.
+/// - bits 27-31: the bytes to copy.
 ///
 /// Half the size of a layout with the offset's base and mask in it, which is worth more than
-/// the lookup of the base: the table is copied over as it is built, and shares the L1 cache
-/// with the output.
+/// the lookup of the base: the table shares the L1 cache with the output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Step(u32);
 
-/// An offset "symbol" whose base is [`AWAY`].
+const SYM_SHIFT: u32 = 16;
+const COUNT_SHIFT: u32 = 21;
+const BITS_SHIFT: u32 = 23;
+const RUN_SHIFT: u32 = 27;
+
+/// An offset "symbol" whose base stands for [`AHEAD`].
 const NO_OFFSET: u32 = 30;
 
-/// The offsets' bases by symbol. The last can't come up: [`build`] fuses neither 30 nor 31.
-static OFFSET_BASES: [u16; 32] = {
-    let mut bases = [AWAY as u16; 32];
+/// The offset "symbol" of a [`SPLIT`] entry, in place: its run is the number of extra bits.
+const UNFUSED: u32 = 31 << SYM_SHIFT;
+
+/// The offsets' bases by symbol. The last can't come up in a whole step: [`build()`] fuses
+/// neither 30 nor 31.
+static OFFSET_BASES: [i16; 32] = {
+    let mut bases = [-(AHEAD as i16); 32];
     let mut sym = 0;
     while sym < 30 {
-        bases[sym] = (OFFSET_RESULTS[sym] >> 16) as u16;
+        bases[sym] = (OFFSET_RESULTS[sym] >> 16) as i16;
         sym += 1;
     }
     bases
@@ -90,29 +104,34 @@ static OFFSET_BASES: [u16; 32] = {
 
 impl Step {
     #[inline(always)]
-    fn literals(low: u16, count: u32, bits: u32) -> Self {
-        Self(u32::from(low) | NO_OFFSET << 16 | count << 26 | bits << 28)
-    }
-
-    #[inline(always)]
     fn count(self) -> usize {
-        (self.0 >> 26 & 3) as usize
+        (self.0 >> COUNT_SHIFT & 3) as usize
     }
 
     #[inline(always)]
     fn run(self) -> usize {
-        (self.0 >> 21 & 31) as usize
+        (self.0 >> RUN_SHIFT) as usize
     }
 
     /// The value of the extra bits, of the `total` bits at the start of `buf`.
     #[inline(always)]
     fn extra(self, buf: u64, total: u8) -> usize {
-        ((buf & mask(u32::from(total & 63))) >> (self.0 >> 28)) as usize
+        ((buf & mask(u32::from(total & 63))) >> (self.0 >> BITS_SHIFT & 15)) as usize
     }
 
     #[inline(always)]
     fn distance(self, buf: u64, total: u8) -> usize {
-        usize::from(OFFSET_BASES[(self.0 >> 16 & 31) as usize]) + self.extra(buf, total)
+        (OFFSET_RESULTS[(self.0 >> SYM_SHIFT & 31) as usize] >> 16) as usize
+            + self.extra(buf, total)
+    }
+
+    /// [`distance`](Self::distance) for a whole step, so with `total` under 64.
+    #[inline(always)]
+    fn whole_distance(self, bases: &[i16; 32], buf: u64, total: u8) -> isize {
+        // SAFETY: only called in functions with BMI2.
+        let low = unsafe { std::arch::x86_64::_bzhi_u64(buf, u32::from(total)) };
+        isize::from(bases[(self.0 >> SYM_SHIFT & 31) as usize])
+            + (low >> (self.0 >> BITS_SHIFT & 15)) as isize
     }
 
     /// The length that a [`SPLIT`] entry stands for.
@@ -130,27 +149,36 @@ pub(crate) struct Steps {
     /// for them.
     totals: [u8; MAX_ENTRIES],
     offset: [u32; OFFSET_ENOUGH],
+    /// [`OFFSET_BASES`], next to the rest so that the loop needs one pointer.
+    bases: [i16; 32],
     /// The literal/length symbols in codeword order, and for each length the first codeword
     /// and its place there: for codewords longer than the table's index.
     sorted: [u16; NUM_LITLEN_SYMS],
     first_code: [u32; 16],
     first_place: [u32; 17],
     bits: u32,
+    /// The block has few matches: `steps` holds entries as [`ENTRY_LITERALS`] says, and `totals`
+    /// nothing of use.
+    mostly_literals: bool,
     /// The tables are those of the static codes, with this many index bits.
     static_bits: u32,
+    scratch: build::Scratch,
 }
 
 impl Steps {
     pub(crate) fn try_new() -> Option<Box<Self>> {
         try_box(Self {
-            steps: [Step::literals(0, 0, 0); MAX_ENTRIES],
+            steps: [Step(0); MAX_ENTRIES],
             totals: [0; MAX_ENTRIES],
             offset: [0; OFFSET_ENOUGH],
+            bases: OFFSET_BASES,
             sorted: [0; NUM_LITLEN_SYMS],
             first_code: [0; 16],
             first_place: [0; 17],
             bits: 0,
+            mostly_literals: false,
             static_bits: 0,
+            scratch: build::Scratch::new(),
         })
     }
 }
@@ -237,7 +265,7 @@ pub(crate) fn inflate(
 /// The index bits that a stream of `compressed` bytes repays.
 fn index_bits(compressed: usize) -> u32 {
     match compressed {
-        0..500 => 9,
+        0..500 => LEAST_BITS,
         500..1500 => 10,
         1500..6000 => 11,
         _ => MAX_BITS,
@@ -247,16 +275,34 @@ fn index_bits(compressed: usize) -> u32 {
 /// Decodes the rest of a Huffman block.
 #[inline(always)]
 fn block(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) -> Option<()> {
+    if s.mostly_literals {
+        return literal_block(s, bits, out, pos);
+    }
     loop {
         let (data, in_pos, _, _) = bits.fast_state();
-        if data.len() - in_pos > FAST_READ
-            && *pos > AWAY + 1
-            && *pos < out.len().saturating_sub(FAST_WRITTEN)
-        {
+        if data.len() - in_pos > FAST_READ && *pos < out.len().saturating_sub(FAST_WRITTEN) {
             // SAFETY: `inflate` requires the features, and the room was just checked.
             unsafe { fast(s, bits, out, pos)? };
         }
         if careful(s, bits, out, pos)? {
+            return Some(());
+        }
+    }
+}
+
+/// [`block`] for one that is mostly literals.
+#[inline(always)]
+fn literal_block(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) -> Option<()> {
+    loop {
+        let (data, in_pos, _, _) = bits.fast_state();
+        if data.len() - in_pos > FAST_READ && *pos < out.len().saturating_sub(LITERALS_WRITTEN) {
+            // SAFETY: `inflate` requires the features, and the room was just checked.
+            unsafe { fast_literals(s, bits, out, pos)? };
+        }
+        bits.refill().ok()?;
+        let (sym, len) = long_codeword(s, bits.buf())?;
+        bits.consume(len);
+        if careful_symbol(s, bits, out, pos, sym)? {
             return Some(());
         }
     }
@@ -281,28 +327,50 @@ fn careful(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) -> O
         bits.consume(u32::from(total));
         return Some(false);
     }
-    let length = if total == SPLIT {
+    if total == SPLIT {
         let (sym, len) = long_codeword(s, buf)?;
         bits.consume(len);
-        match sym {
-            0..256 => {
-                *out.get_mut(*pos)? = sym as u8;
-                *pos += 1;
-                return Some(false);
-            }
-            256 => return Some(true),
-            _ => {
-                let result = LITLEN_RESULTS[usize::from(sym)];
-                let extra = result & 0xff;
-                let length = (result >> 16) as usize + bits.peek(extra) as usize;
-                bits.consume(extra);
-                length
-            }
+        return careful_symbol(s, bits, out, pos, sym);
+    }
+    bits.consume(u32::from(total - SPLIT));
+    careful_match(s, bits, out, pos, step.length(buf, total))
+}
+
+/// The rest of a symbol whose codeword is consumed. Returns whether it was the end of the block.
+#[inline(always)]
+fn careful_symbol(
+    s: &Steps,
+    bits: &mut Bits<'_>,
+    out: &mut [u8],
+    pos: &mut usize,
+    sym: u16,
+) -> Option<bool> {
+    match sym {
+        0..256 => {
+            *out.get_mut(*pos)? = sym as u8;
+            *pos += 1;
+            Some(false)
         }
-    } else {
-        bits.consume(u32::from(total - SPLIT));
-        step.length(buf, total)
-    };
+        256 => Some(true),
+        _ => {
+            let result = LITLEN_RESULTS[usize::from(sym)];
+            let extra = result & 0xff;
+            let length = (result >> 16) as usize + bits.peek(extra) as usize;
+            bits.consume(extra);
+            careful_match(s, bits, out, pos, length)
+        }
+    }
+}
+
+/// The rest of a match whose length is consumed.
+#[inline(always)]
+fn careful_match(
+    s: &Steps,
+    bits: &mut Bits<'_>,
+    out: &mut [u8],
+    pos: &mut usize,
+    length: usize,
+) -> Option<bool> {
     let mut entry = s.offset[(bits.buf() & mask(OFFSET_TABLEBITS)) as usize];
     if entry & EXCEPTIONAL != 0 {
         bits.consume(OFFSET_TABLEBITS);
@@ -344,7 +412,7 @@ fn long_codeword(s: &Steps, buf: u64) -> Option<(u16, u32)> {
 /// # Safety
 ///
 /// The CPU must have BMI2 and AVX2. More than [`FAST_READ`] bytes of input and
-/// [`FAST_WRITTEN`] of output must be left, and more than `AWAY + 1` bytes written.
+/// [`FAST_WRITTEN`] of output must be left.
 #[target_feature(enable = "bmi2,avx2")]
 #[inline(never)]
 unsafe fn fast(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) -> Option<()> {
@@ -352,15 +420,15 @@ unsafe fn fast(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) 
     let index_mask = mask(s.bits);
     debug_assert!(s.bits <= MAX_BITS);
     // SAFETY: the loop's condition keeps `b.next` at least `FAST_READ` bytes from the end of the
-    // input and `dst` at least `FAST_WRITTEN` from the end of the output at the start of each
+    // input and `at_out` at least `FAST_WRITTEN` from the end of the output at the start of each
     // iteration, which reads one word and writes at most that much. Indices are masked to
-    // the tables' size. A copy starts at most `dst - base` back: checked for matches, and
-    // literal steps copy from `AWAY` or one more back, which the caller has written.
+    // the tables' size. A copy starts at most `at_out` back: checked for matches, and
+    // literal steps copy from ahead, in the room that the condition leaves.
     unsafe {
         let base = out.as_mut_ptr();
-        let mut dst = base.add(*pos);
-        let out_all = base.add(out.len());
-        let out_end = base.add(out.len() - FAST_WRITTEN);
+        // Positions, not pointers: a distance is then compared with one instruction.
+        let mut at_out = *pos;
+        let out_end = out.len() - FAST_WRITTEN;
         let in_end = data.as_ptr().add(data.len() - FAST_READ);
         let mut b = FastBits {
             next: data.as_ptr().add(in_pos),
@@ -375,21 +443,23 @@ unsafe fn fast(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) 
         macro_rules! whole {
             () => {{
                 let step = *s.steps.get_unchecked(at);
-                let distance = step.distance(b.buf, total);
+                let distance = step.whole_distance(&s.bases, b.buf, total);
                 b.consume(u32::from(total));
                 at = (b.buf & index_mask) as usize;
                 total = *s.totals.get_unchecked(at);
-                if distance > dst.offset_from_unsigned(base) {
+                if distance > at_out as isize {
                     return None;
                 }
-                dst.cast::<u16>().write_unaligned((step.0 as u16).to_le());
-                let to = dst.add(step.count());
-                copy32(to.sub(distance), to);
-                dst = to.add(step.run());
+                base.add(at_out)
+                    .cast::<u16>()
+                    .write_unaligned((step.0 as u16).to_le());
+                let to = at_out + step.count();
+                copy32(base.offset(to as isize - distance), base.add(to));
+                at_out = to + step.run();
             }};
         }
 
-        while b.next <= in_end && dst <= out_end {
+        while b.next <= in_end && at_out <= out_end {
             b.refill();
             if total < SPLIT {
                 whole!();
@@ -402,7 +472,7 @@ unsafe fn fast(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) 
                 break;
             }
             let length = s.steps.get_unchecked(at).length(b.buf, total);
-            if length + super::FAST_COPY_SLACK > out_all.offset_from_unsigned(dst) {
+            if length + super::FAST_COPY_SLACK > out.len() - at_out {
                 break;
             }
             b.consume(u32::from(total - SPLIT));
@@ -417,18 +487,130 @@ unsafe fn fast(s: &Steps, bits: &mut Bits<'_>, out: &mut [u8], pos: &mut usize) 
             b.consume(entry);
             at = (b.buf & index_mask) as usize;
             total = *s.totals.get_unchecked(at);
-            if offset > dst.offset_from_unsigned(base) {
+            if offset > at_out {
                 return None;
             }
-            copy_vectors(dst, offset, length);
-            dst = dst.add(length);
+            copy_vectors(base.add(at_out), offset, length);
+            at_out += length;
+        }
+        bits.set_fast_state(b.next.offset_from_unsigned(data.as_ptr()), b.buf, b.left());
+        *pos = at_out;
+    }
+    Some(())
+}
+
+/// What an entry does in a block that is mostly literals, whose loop branches on whether it is
+/// literals or a match, since it is nearly always the first.
+///
+/// - bits 0-5: the bits it takes.
+/// - bits 6-7: how many literals. With none, it is a length, or 0: the end of the block, or a
+///   codeword longer than the table's index.
+/// - bits 8-31: the literals. For a length, bits 8-15 are the codeword's bits, which the extra
+///   bits follow, and bits 16-31 the base.
+const ENTRY_LITERALS: u32 = 3 << 6;
+
+/// The most output that an iteration of [`fast_literals`] writes past where it starts, but for a
+/// match, which checks its own room: four times three literals, and a byte more.
+const LITERALS_WRITTEN: usize = 4 * 3 + 1;
+
+// Four entries, or a match, take no more than a refill, and leave enough for the next lookup.
+const _: () = assert!(4 * MAX_BITS <= CONSUMABLE && 64 - 4 * MAX_BITS >= MAX_BITS);
+
+/// [`fast`] for a block that is mostly literals.
+///
+/// # Safety
+///
+/// The CPU must have BMI2 and AVX2. More than [`FAST_READ`] bytes of input and
+/// [`LITERALS_WRITTEN`] of output must be left.
+#[target_feature(enable = "bmi2,avx2")]
+#[inline(never)]
+unsafe fn fast_literals(
+    s: &Steps,
+    bits: &mut Bits<'_>,
+    out: &mut [u8],
+    pos: &mut usize,
+) -> Option<()> {
+    let (data, in_pos, buf, left) = bits.fast_state();
+    let index_mask = mask(s.bits);
+    debug_assert!(s.bits <= MAX_BITS);
+    // SAFETY: as in `fast`: an iteration reads one word and writes at most `LITERALS_WRITTEN`
+    // bytes, and the loop's condition leaves room for both. A match checks its own room and
+    // how far back it starts.
+    unsafe {
+        let base = out.as_mut_ptr();
+        let mut at_out = *pos;
+        let out_end = out.len() - LITERALS_WRITTEN;
+        let in_end = data.as_ptr().add(data.len() - FAST_READ);
+        let mut b = FastBits {
+            next: data.as_ptr().add(in_pos),
+            buf,
+            left,
+        };
+        b.refill();
+        let look_up = |buf: u64| s.steps.get_unchecked((buf & index_mask) as usize).0;
+        let mut entry = look_up(b.buf);
+
+        macro_rules! literals {
+            () => {{
+                let some = entry;
+                // Only the low six bits of the count matter until the end, and the rest of the
+                // entry changes none of them.
+                b.buf >>= some & 63;
+                b.left = b.left.wrapping_sub(some);
+                entry = look_up(b.buf);
+                base.add(at_out)
+                    .cast::<u32>()
+                    .write_unaligned((some >> 8).to_le());
+                at_out += (some as u8 >> 6) as usize;
+            }};
+        }
+
+        while b.next <= in_end && at_out <= out_end {
+            b.refill();
+            if entry & ENTRY_LITERALS != 0 {
+                literals!();
+                if entry & ENTRY_LITERALS != 0 {
+                    literals!();
+                    if entry & ENTRY_LITERALS != 0 {
+                        literals!();
+                        if entry & ENTRY_LITERALS != 0 {
+                            literals!();
+                        }
+                    }
+                }
+                continue;
+            }
+            if entry == 0 {
+                break;
+            }
+            let extra = (b.buf & mask(entry & 63)) >> (entry >> 8 & 63);
+            let length = (entry >> 16) as usize + extra as usize;
+            if length + super::FAST_COPY_SLACK > out.len() - at_out {
+                break;
+            }
+            b.consume(entry & 63);
+            let mut back = *s
+                .offset
+                .get_unchecked((b.buf & mask(OFFSET_TABLEBITS)) as usize);
+            if back & EXCEPTIONAL != 0 {
+                b.consume(OFFSET_TABLEBITS);
+                back = s.offset[subtable_index(back, b.buf)];
+            }
+            let offset = (back >> 16) as usize + super::fast_extra_bits::<true>(back, b.buf);
+            b.consume(back);
+            entry = look_up(b.buf);
+            if offset > at_out {
+                return None;
+            }
+            copy_vectors(base.add(at_out), offset, length);
+            at_out += length;
         }
         bits.set_fast_state(
             b.next.offset_from_unsigned(data.as_ptr()),
             b.buf,
-            u32::from(b.left as u8),
+            b.left & 63,
         );
-        *pos = dst.offset_from_unsigned(base);
+        *pos = at_out;
     }
     Some(())
 }
@@ -443,16 +625,6 @@ unsafe fn copy32(src: *const u8, dst: *mut u8) {
     use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256};
     // SAFETY: as the caller promises.
     unsafe { _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast())) }
-}
-
-/// A literal/length code's symbols in codeword order.
-struct Sorted {
-    /// `start[len]..start[len + 1]` are the places of the symbols of `len` bits, the unused
-    /// ones first. The literals come first in each: up to `lit_end[len]`.
-    start: [usize; 17],
-    lit_end: [usize; 16],
-    syms: [u16; NUM_LITLEN_SYMS],
-    first_code: [u32; 16],
 }
 
 /// Sorts a literal/length code's symbols, or returns `None` unless the code is complete.
@@ -514,47 +686,6 @@ fn sort(lens: &[u8]) -> Option<Sorted> {
     Some(r)
 }
 
-/// Copies the first `half` entries to the `half` after them. It may also write some after
-/// those, which the next doubling writes again, or, with all of them written, none.
-///
-/// # Safety
-///
-/// The CPU must have AVX2, and `half` must be a power of two of at most half the entries.
-#[inline(always)]
-unsafe fn double(steps: &mut [Step; MAX_ENTRIES], totals: &mut [u8; MAX_ENTRIES], half: usize) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
-    const CHUNK: usize = 32;
-    debug_assert!(half.is_power_of_two() && 2 * half <= MAX_ENTRIES);
-    let (steps, totals) = (steps.as_mut_ptr(), totals.as_mut_ptr());
-    let mut i = 0;
-    // SAFETY: each turn reads `CHUNK` entries from `i` and writes them from `half + i`. For
-    // `half >= CHUNK` both end by `2 * half`; below, the one turn ends by `2 * CHUNK`. Loading
-    // the whole chunk before storing it keeps the first `half` right where the two overlap.
-    unsafe {
-        loop {
-            let from = steps.add(i).cast::<__m256i>();
-            let to = steps.add(half + i).cast::<__m256i>();
-            let chunk: [__m256i; CHUNK / 8] =
-                std::array::from_fn(|k| _mm256_loadu_si256(from.add(k)));
-            let sizes = _mm256_loadu_si256(totals.add(i).cast());
-            for (k, &eight) in chunk.iter().enumerate() {
-                _mm256_storeu_si256(to.add(k), eight);
-            }
-            _mm256_storeu_si256(totals.add(half + i).cast(), sizes);
-            i += CHUNK;
-            if i >= half {
-                break;
-            }
-        }
-    }
-}
-
-/// The `len`-bit codeword `code` with its bits in reverse, DEFLATE's order.
-#[inline(always)]
-fn reversed(code: u32, len: u32) -> u32 {
-    u32::from((code as u16).reverse_bits()) >> (16 - len)
-}
-
 /// Builds the tables, or returns `None` for a code that the ordinary decoder has to judge.
 #[target_feature(enable = "bmi2,avx2")]
 #[inline(never)]
@@ -575,185 +706,43 @@ fn build(s: &mut Steps, litlen: &[u8], offset: &[u8], most: u32) -> Option<()> {
     for (place, &start) in s.first_place.iter_mut().zip(&lits.start) {
         *place = start as u32;
     }
-    s.bits = most;
-
-    // The offsets in codeword order, each as the step of a match of length 0 whose length
-    // takes no bits: a run's own step added to it is the step of the two.
-    let mut counts = [0u8; 16];
-    for &len in offset {
-        counts[usize::from(len & 15)] += 1;
-    }
-    let mut back_start = [0u8; 17];
-    let mut back_code = [0u32; 16];
-    // Bit `31 - len` for each length that has codewords.
-    let mut back_lens = 0u32;
-    let mut code = 0;
-    for len in 1..16 {
-        code <<= 1;
-        back_code[len] = code;
-        code += u32::from(counts[len]);
-        back_start[len + 1] = back_start[len] + counts[len];
-        back_lens |= u32::from(counts[len] != 0) << (31 - len);
-    }
-    // An incomplete offset code still decodes, by the table above, but isn't fused into steps.
-    if code != 1 << 15 {
-        back_lens = 0;
-    }
-    let mut backs = [Back {
-        step: 0,
-        rev: 0,
-        base: u16::MAX,
-        total: 0,
-    }; NUM_OFFSET_SYMS];
-    let mut next = back_start;
-    for (sym, &len) in offset.iter().enumerate() {
-        let len = usize::from(len & 15);
-        if len == 0 || len >= most as usize {
-            continue;
-        }
-        let place = usize::from(next[len]);
-        next[len] += 1;
-        // The two symbols that the format doesn't have aren't fused.
-        let base = if sym < 30 {
-            OFFSET_RESULTS[sym] >> 16
-        } else {
-            0
-        };
-        let extra = OFFSET_RESULTS[sym] & 0xff;
-        let n = (place - usize::from(back_start[len])) as u32;
-        backs[place] = Back {
-            step: (sym as u32) << 16 | (len as u32) << 28,
-            rev: reversed(back_code[len] + n, len as u32) as u16,
-            base: base as u16,
-            total: len as u8 + extra as u8,
-        };
-    }
-
-    let (steps, totals) = (&mut s.steps, &mut s.totals);
-    const MASK: usize = MAX_ENTRIES - 1;
-    totals[0] = SPLIT;
-    let mut revs = [0u16; NUM_LITLEN_SYMS];
-    // Bit `len`, and bit `31 - len`, for each length that has literals.
-    let (mut lit_lens, mut lit_lens_back) = (0u32, 0u32);
-    // The lengths short enough for a step, by the bits that spell them, extra bits included.
-    let mut runs = [[Run { word: 0, bytes: 0 }; RUNS_ROOM]; MAX_BITS as usize + 3];
-    let mut num_runs = [0u8; MAX_BITS as usize + 3];
-    let mut run_lens = 0u32;
-    for bits in 1..=most {
-        // One more index bit, which no entry so far depends on.
-        let b = bits as usize;
-        let half = 1 << (b - 1);
-        // SAFETY: `half` is at most half the tables' size, and at least 32 or `CHUNK` entries
-        // are there past it; the function has AVX2.
-        unsafe { double(steps, totals, half) };
-
-        let mut code = lits.first_code[b];
-        let literals = lits.start[b]..lits.lit_end[b];
-        for (slot, &sym) in revs[literals.clone()].iter_mut().zip(&lits.syms[literals]) {
-            let rev = reversed(code, bits);
-            code += 1;
-            *slot = rev as u16;
-            steps[rev as usize & MASK] = Step::literals(sym, 1, bits);
-            totals[rev as usize & MASK] = bits as u8;
-        }
-        let has = u32::from(lits.start[b] != lits.lit_end[b]);
-        lit_lens |= has << bits;
-        lit_lens_back |= has << (31 - bits);
-        for place in lits.lit_end[b]..lits.start[b + 1] {
-            let rev = reversed(code, bits);
-            code += 1;
-            let sym = usize::from(lits.syms[place]);
-            // The end of the block keeps `SPLIT`, which each slot has until a codeword takes it.
-            if sym == 256 {
-                continue;
-            }
-            let (base, extra) = (LITLEN_RESULTS[sym] >> 16, LITLEN_RESULTS[sym] & 0xff);
-            steps[rev as usize & MASK] = Step(base | bits << 28);
-            totals[rev as usize & MASK] = SPLIT + (bits + extra) as u8;
-            if sym <= LAST_SHORT {
-                // Up to four lengths, all written, and as many counted as there are.
-                let spelled = (bits + extra) as usize;
-                let at = usize::from(num_runs[spelled]);
-                for e in 0..4 {
-                    runs[spelled][at + e] = Run {
-                        word: (rev | (e as u32) << bits) as u16,
-                        bytes: (base + e as u32) as u8,
-                    };
-                }
-                const _: () = assert!(MAX_RUN == (LITLEN_RESULTS[LAST_SHORT] >> 16) as usize);
-                let n = if sym == LAST_SHORT { 1 } else { 1 << extra };
-                num_runs[spelled] += n;
-                run_lens |= 1 << spelled;
-            }
-        }
-
-        // Pairs of literals that take `bits` bits together, for each split of those bits that
-        // has any.
-        let mut splits = lit_lens & lit_lens_back >> (31 - bits);
-        while splits != 0 {
-            let a = splits.trailing_zeros() as usize;
-            splits &= splits - 1;
-            let firsts = lits.start[a]..lits.lit_end[a];
-            let seconds = lits.start[b - a]..lits.lit_end[b - a];
-            for (&rev2, &sym2) in revs[seconds.clone()].iter().zip(&lits.syms[seconds]) {
-                let high = usize::from(rev2) << a;
-                for (&rev1, &sym1) in revs[firsts.clone()].iter().zip(&lits.syms[firsts.clone()]) {
-                    let at = (high | usize::from(rev1)) & MASK;
-                    steps[at] = Step::literals(sym2 << 8 | sym1, 2, bits);
-                    totals[at] = bits as u8;
-                }
-            }
-        }
-
-        // Short matches whose length, its extra bits and the offset's codeword do. A match
-        // that may overlap itself is not a step: its copy is not one load.
-        let mut splits = run_lens & back_lens >> (31 - bits);
-        while splits != 0 {
-            let a = splits.trailing_zeros() as usize;
-            splits &= splits - 1;
-            let back = usize::from(back_start[b - a])..usize::from(back_start[b - a + 1]);
-            for run in &runs[a][..usize::from(num_runs[a])] {
-                let own = u32::from(run.bytes) << 21 | (a as u32) << 28;
-                for back in backs[back.clone()].iter().rev() {
-                    if back.base < u16::from(run.bytes) {
-                        // Offsets only get shorter from here, except after the two symbols
-                        // that the format doesn't have, which come last.
-                        if back.base == 0 {
-                            continue;
-                        }
-                        break;
-                    }
-                    let at = (usize::from(run.word) | usize::from(back.rev) << a) & MASK;
-                    steps[at] = Step(back.step + own);
-                    totals[at] = back.total + a as u8;
-                }
-            }
-        }
+    // How much of the codespace the lengths have is about how often they occur.
+    let lengths: u32 = (1..16)
+        .map(|len| ((lits.start[len + 1] - lits.lit_end[len]) as u32) << (15 - len))
+        .sum();
+    s.mostly_literals = lengths < FEW_LENGTHS;
+    let bits = if s.mostly_literals {
+        // The block ends once, so the length of that codeword tells about how many symbols it
+        // has. A small one doesn't repay a large table.
+        most.min(u32::from(litlen[256]).clamp(LEAST_BITS, MAX_BITS))
+    } else {
+        most
+    };
+    s.bits = bits;
+    if s.mostly_literals {
+        build::literals(&mut s.scratch, &mut s.steps, &lits, bits);
+    } else {
+        // An incomplete offset code still decodes, by the table above, but isn't fused.
+        let offsets = build::Offsets::new(offset);
+        build::steps(
+            &mut s.scratch,
+            &mut s.steps,
+            &mut s.totals,
+            &lits,
+            offsets.as_ref(),
+            bits,
+        );
     }
     Some(())
 }
 
-/// A length of at most [`MAX_RUN`] and the bits that spell it, extra bits included.
-#[derive(Clone, Copy)]
-struct Run {
-    word: u16,
-    bytes: u8,
-}
+/// A block is mostly literals when the codewords for lengths, and for its end, start fewer than
+/// this many of the 32,768 values of 15 bits: when they are under 7% of its symbols, or so.
+const FEW_LENGTHS: u32 = 32_768 * 7 / 100;
 
 /// The last length symbol with a length of at most [`MAX_RUN`]: it stands for 31 to 34.
 const LAST_SHORT: usize = 272;
-
-/// Room for every [`Run`] spelled in as many bits, and the unused ones written after them.
-const RUNS_ROOM: usize = 40;
-
-/// An offset symbol, as [`build`] fuses it with a run.
-#[derive(Clone, Copy)]
-struct Back {
-    step: u32,
-    rev: u16,
-    base: u16,
-    total: u8,
-}
+const _: () = assert!(MAX_RUN == (LITLEN_RESULTS[LAST_SHORT] >> 16) as usize);
 
 #[cfg(test)]
 mod tests {
@@ -775,8 +764,9 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let mut mostly_literals = 0;
         for len in [0usize, 1, 50, 129, 130, 131, 400, 5000, 65_280, 200_000] {
-            for kind in 0..6 {
+            for kind in 0..8 {
                 let mut data: Vec<u8> = Vec::with_capacity(len + 300);
                 while data.len() < len {
                     let r = next();
@@ -786,6 +776,22 @@ mod tests {
                         // Skewed, for codewords longer than the table's index.
                         2 => data.push(r.trailing_zeros() as u8 * 5 + (r >> 62) as u8),
                         3 => data.push(0),
+                        // Mostly literals, from few and from many with a long tail, and a match
+                        // here and there.
+                        6 | 7 => {
+                            for _ in 0..200 + (r >> 40) % 2000 {
+                                let r = next();
+                                data.push(if kind == 6 {
+                                    b"!5:?IS"[(r % 36).isqrt() as usize]
+                                } else {
+                                    (r.trailing_zeros().min(20) * 7 + 40) as u8 + (r >> 61) as u8
+                                });
+                            }
+                            let far = 1 + (r >> 8) as usize % data.len().min(32_768);
+                            for _ in 0..3 + (r >> 50) as usize % 256 {
+                                data.push(data[data.len() - far]);
+                            }
+                        }
                         // Literals between matches of every length and many distances.
                         _ => {
                             let far = (r >> 8) as usize % if kind == 4 { 40 } else { 32_768 } + 1;
@@ -815,6 +821,7 @@ mod tests {
                         written: len,
                     };
                     assert_eq!(done, Some(want), "kind {kind} length {len} level {level}");
+                    mostly_literals += usize::from(s.mostly_literals);
                     assert!(
                         out == data,
                         "kind {kind} length {len} level {level}: output"
@@ -822,5 +829,6 @@ mod tests {
                 }
             }
         }
+        assert!(mostly_literals > 20, "{mostly_literals} streams ended so");
     }
 }

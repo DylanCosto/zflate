@@ -297,7 +297,7 @@ fn fast_level_1_edges() {
 
 /// Lines as in a VCF of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of
 /// odd positions only made this three times as large as level 1 does. The separators are not
-/// VCF's, with which the ordinary level 1 would get them.
+/// VCF's, with which the parser for variants would get them.
 #[cfg(feature = "fast-level1")]
 #[test]
 fn fast_level_1_finds_genotypes() {
@@ -329,11 +329,11 @@ fn fast_level_1_finds_genotypes() {
     );
 }
 
-/// Variants get the ordinary level 1 from the experimental one, and reads do not, whatever came
-/// before: each output is the same from a new compressor.
+/// Variants have a parser of their own in the experimental level 1. Whatever came before, each
+/// output is the same from a new compressor, and variants' are smaller than from the ordinary one.
 #[cfg(feature = "fast-level1")]
 #[test]
-fn fast_level_1_leaves_variants_to_level_1() {
+fn fast_level_1_on_variants_and_reads() {
     let mut rng = Rng(0xBB67_AE85_84CA_A73B);
     let mut vcf = Vec::new();
     while vcf.len() < 65_280 {
@@ -374,7 +374,11 @@ fn fast_level_1_leaves_variants_to_level_1() {
             out == output(&mut new_fast(), data),
             "depends on earlier inputs"
         );
-        assert_eq!(out == ordinary, data == &vcf);
+        assert!(out != ordinary);
+        if data == &vcf {
+            let lens = [out.len(), ordinary.len()];
+            assert!(lens[0] < lens[1], "{lens:?}");
+        }
     }
 }
 
@@ -438,10 +442,11 @@ fn stored_blocks_fail_cleanly_in_a_small_buffer() {
 /// larger: it gets 5%, and the same 0.2% for all together. The level 1 of other CPUs is
 /// checked on every CPU, to 1%.
 ///
-/// Level 5 is the exception: it searches less deeply than libdeflate's and takes no 3-byte
+/// Levels 2 to 5 are the exceptions. Level 5 searches less deeply than libdeflate's and takes no 3-byte
 /// matches, for 23-26% more speed on real BAMs and 22-42% on other files, at -1% to +1.5%
 /// size on them. Small synthetic inputs, like the repetitive text here, can lose more; it
-/// gets 3%.
+/// gets 3%. Levels 3 and 4 do the same with shallower searches still: at most 0.1% larger on
+/// real BAMs, but 8% on that text, so they get 9%. Level 2 is 3.5% larger on it, and gets 4%.
 #[test]
 fn sizes_track_libdeflate() {
     let mut inputs = vector_inputs();
@@ -464,12 +469,12 @@ fn sizes_track_libdeflate() {
             libdeflater::CompressionLvl::new(i32::from(level)).expect("level"),
         );
         let (mut ours, mut theirs) = (0, 0);
-        let (per_input, total) = if level == 5 {
-            (1.03, 1.03)
-        } else if fast {
-            (1.05, 1.002)
-        } else {
-            (1.01, 1.002)
+        let (per_input, total) = match level {
+            _ if fast => (1.05, 1.002),
+            2 => (1.04, 1.04),
+            3 | 4 => (1.09, 1.08),
+            5 => (1.03, 1.03),
+            _ => (1.01, 1.002),
         };
         for (i, data) in inputs.iter().enumerate() {
             let mut out = vec![0; deflate_compress_bound(data.len())];

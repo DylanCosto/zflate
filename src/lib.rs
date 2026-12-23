@@ -8,7 +8,7 @@
 //!
 //! - `branchless` (on by default): on x86-64 CPUs with AVX2 and BMI2, detected at run time,
 //!   data that compresses up to 8:1 is decoded by a branch-free decoder, which is faster on it.
-//!   It adds about 22 KB to each [`Decompressor`]. Elsewhere it has no effect.
+//!   It adds about 72 KB to each [`Decompressor`]. Elsewhere it has no effect.
 //! - `fast-level1` (off by default, experimental): `Compressor::try_new_fast`, which gives the
 //!   bytes that level 1 gives on x86-64 CPUs with AVX2 on every CPU.
 //! - `branchless-always` and `force-portable` are for testing zflate itself.
@@ -368,15 +368,23 @@ impl Decompressor {
 /// A compression level, as libdeflate's: 0 stores the data uncompressed, 1 is the fastest,
 /// and 12 compresses the most.
 ///
-/// Each level compresses as libdeflate's does, to within about 0.05% in size, except level
-/// 5, which searches less deeply and takes no 3-byte matches: on BAM, BCF, VCF and FASTA
-/// files it is 21-77% faster than libdeflate's level 5, and its output is between 1% smaller
-/// and 1.5% larger. Other data can grow more (CRAM's gzip blocks of unaligned HiFi reads:
-/// 8.8%).
+/// Each level compresses as libdeflate's does, to within about 0.05% in size, except levels
+/// 2 to 5, which search less deeply and take no 3-byte matches, and what depends on the CPU.
+/// On BAM, BCF and VCF files, level 5 is 1.1 to 1.5 times as fast as libdeflate 1.27.1's, and its
+/// output is between 1% smaller and 1.5% larger. Other data can grow more (CRAM's gzip blocks of
+/// unaligned HiFi reads: 8.8%). Levels 3 and 4 give about libdeflate's size or less on BAM, but up
+/// to 3.4% and 6.9% more on FASTA, and on FASTQ and SAM text of long reads.
 ///
-/// Level 1 depends on the CPU. On x86-64 with AVX2 it has a faster parser for inputs of up to
-/// 65,535 bytes that do not look like BCF or VCF, so **the compressed bytes differ between
-/// CPUs**; what they decompress to does not. On long reads that is 1.9 to 2.5 times as fast, and
+/// Levels 1 to 9 depend on the CPU. **On x86-64 with AVX2, the compressed bytes differ from other
+/// CPUs'** for inputs of up to 65,535 bytes; what they decompress to does not. There, levels 2 to 5
+/// for inputs that look like long reads, and levels 6 to 9 for all, write each 2 KiB with matches or
+/// as literals alone, whichever is smaller. HiFi BAMs come out 8-10% smaller than from
+/// libdeflate's same level, and Nanopore ones 3-4%, or up to 0.5% at levels 2 and 3, which are about
+/// 1.5 times as fast. A compressor takes about 0.6 MB more.
+///
+/// Level 1 there has two parsers of its own for these inputs. One is for BCF and VCF, or text with as
+/// many separators: 1.2 to 1.8 times as fast as level 1 elsewhere, and between 17% smaller and
+/// 1.2% larger. The other, for the rest, is made for long reads: 1.9 to 2.5 times as fast on them, and
 /// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and parts of a file of
 /// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). Data that is
 /// not BAM can grow more: a CSV file by 7%, a program by 14% and a word list by 26%, and very
@@ -392,8 +400,8 @@ impl CompressionLevel {
     pub const FASTEST: Self = Self(1);
     /// The default: level 1, for speed on long reads. It was level 6, as libdeflate's and zlib's
     /// is, before zflate 1.1.0. Level 6 suits files that are kept rather than passed on: next to
-    /// it, level 1's long-read BAMs were 1% smaller to 3% larger, but Illumina BAM 20% larger,
-    /// BCF 33% and a CSV file 44%.
+    /// it, level 1's long-read BAMs were 7% larger, Illumina BAM 19% to 20%, BCF 27% and a CSV file
+    /// 44%.
     pub const DEFAULT: Self = Self::FASTEST;
     /// The most compression.
     pub const BEST: Self = Self(12);

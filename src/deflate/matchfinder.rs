@@ -566,6 +566,17 @@ impl<const N: usize> Chains<N> {
         }
     }
 
+    /// The hashes for a search at `pos`, for a parser that did not come from the position before.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn hashes_at<const FIND3: bool>(data: &[u8], pos: usize) -> [usize; 2] {
+        if data.len() - pos >= 4 {
+            Self::hashes::<FIND3>(load_u32(data, pos))
+        } else {
+            [0; 2]
+        }
+    }
+
     /// The 3-byte (with `FIND3`; else 0) and 4-byte hashes of `seq`'s bytes.
     #[inline(always)]
     fn hashes<const FIND3: bool>(seq: u32) -> [usize; 2] {
@@ -1002,7 +1013,8 @@ impl BinaryTrees {
         max_depth: u32,
         matches: &mut Vec<LzMatch>,
     ) {
-        debug_assert!(max_len >= TREES_REQUIRED_BYTES && pos + max_len as usize <= data.len());
+        assert!(max_len >= TREES_REQUIRED_BYTES && pos + max_len as usize <= data.len());
+        assert!(nice_len <= max_len);
         let (hash3, hash4, children) = (&mut self.hash3, &mut self.hash4, &mut self.children);
         let cur = self.window.pos(pos, || {
             rebase(hash3.as_flattened_mut());
@@ -1054,12 +1066,23 @@ impl BinaryTrees {
         let mut len = 0;
         let mut best_len = 3;
         let mut depth = max_depth;
-        loop {
-            let m = self.window.at(node);
+        // A position comes after those in its tree, which are over the cutoff.
+        while let Some(m) = self.window.before(node, pos) {
+            // SAFETY: `m` is before `pos`, there are `max_len` bytes at `pos`, and `len` is below
+            // that: this returns once a length reaches `nice_len`, at most `max_len`. (Recorded
+            // lengths up to `best_len` are below `nice_len` too, or at most 3.)
+            let bytes = |len: u32| unsafe {
+                (
+                    *data.get_unchecked(m + len as usize),
+                    *data.get_unchecked(pos + len as usize),
+                )
+            };
             // The node agrees with `pos` for at least `len` bytes: the shorter of the
             // lower and higher bounds' agreements.
-            if data[m + len as usize] == data[pos + len as usize] {
-                len = lz_extend(data, pos, m, len + 1, max_len);
+            let (mut theirs, mut ours) = bytes(len);
+            if theirs == ours {
+                // SAFETY: as above.
+                len = unsafe { lz_extend_unchecked(data, pos, m, len + 1, max_len) };
                 if !RECORD || len > best_len {
                     if RECORD {
                         best_len = len;
@@ -1075,8 +1098,9 @@ impl BinaryTrees {
                         return;
                     }
                 }
+                (theirs, ours) = bytes(len);
             }
-            if data[m + len as usize] < data[pos + len as usize] {
+            if theirs < ours {
                 self.children[pending_lt] = node;
                 pending_lt = left(node) + 1;
                 node = self.children[pending_lt];
@@ -1091,20 +1115,17 @@ impl BinaryTrees {
             }
             depth -= 1;
             if node <= cutoff || depth == 0 {
-                self.children[pending_lt] = EMPTY;
-                self.children[pending_gt] = EMPTY;
-                return;
+                break;
             }
         }
+        self.children[pending_lt] = EMPTY;
+        self.children[pending_gt] = EMPTY;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Level 5's search depth, the deepest any of its searches goes.
-    const DEPTH: u32 = 12;
 
     /// A short input: random bytes over a small alphabet, then `run` bytes that repeat the
     /// `period` bytes before them, then random bytes, the same pattern again, and more random
@@ -1210,9 +1231,16 @@ mod tests {
         }
     }
 
-    /// Leaving out the inserts of a periodic match at level 5 changes no later search.
+    /// Leaving out the inserts of a periodic match at levels 3 to 5 changes no later search.
     #[test]
-    fn level_5_skips_only_inserts_that_cannot_matter() {
+    fn levels_3_to_5_skip_only_inserts_that_cannot_matter() {
+        // Each level's search depth, the deepest any of its searches goes, and its look-ahead's.
+        for (depth, lookahead) in [(6, 1), (8, 2), (12, 3)] {
+            check_skipped_inserts(depth, lookahead);
+        }
+    }
+
+    fn check_skipped_inserts(full_depth: u32, lookahead: u32) {
         let mut seed = 0x2545_F491_4F6C_DD1D;
         for period in [1, 2, 3, 4, 7, 13, 64, 129, 300] {
             for len in [31, 32, 40, 100, 200, 258] {
@@ -1231,13 +1259,13 @@ mod tests {
                     start + 1,
                     len - 1,
                     period as u32,
-                    DEPTH,
+                    full_depth,
                 );
-                // Every later position, searched as deep as level 5's search and as its
-                // look-ahead (3), in turn.
+                // Every later position, searched as deep as the level's search and as its
+                // look-ahead, in turn.
                 for pos in start + len..data.len() - 5 {
                     let max_len = (data.len() - pos).min(258) as u32;
-                    let depth = if pos % 2 == 0 { DEPTH } else { 3 };
+                    let depth = if pos % 2 == 0 { full_depth } else { lookahead };
                     let a = all.longest_match::<true, false>(
                         &mut all_hashes,
                         &data,
@@ -1259,7 +1287,7 @@ mod tests {
                     assert_eq!(
                         (a.len, a.offset),
                         (s.len, s.offset),
-                        "period {period}, length {len}, position {pos}"
+                        "depth {full_depth}, period {period}, length {len}, position {pos}"
                     );
                 }
             }

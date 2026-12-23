@@ -3,6 +3,8 @@
 //! through the block under a cost model, which is refined from the codes the path gives,
 //! over several passes.
 
+#[cfg(target_arch = "x86_64")]
+use super::fast::has_avx2;
 use super::{
     bitstream::BitWriter,
     block::{Body, OPTIMUM_LEN_MASK, OPTIMUM_OFFSET_SHIFT, OptimumNode, Sequence},
@@ -29,11 +31,14 @@ const MATCH_CACHE_LENGTH: usize = SOFT_MAX_BLOCK_LENGTH * 5;
 /// ends the block, then a position's matches (up to 256, of increasing lengths), its count, and
 /// the positions a nice match covers (up to 257).
 const CACHE_CAPACITY: usize = MATCH_CACHE_LENGTH + 2 * MAX_MATCH_LEN as usize;
-/// The most nodes a block takes: its length, at most [`SOFT_MAX_BLOCK_LENGTH`] and the positions
-/// a nice match covers past it, and a match's length past its end.
-const NODES_CAPACITY: usize = SOFT_MAX_BLOCK_LENGTH + 2 * MAX_MATCH_LEN as usize;
-/// The cost to the end from a node past the block's end: too much for any path to use.
-const COST_PAST_END: u32 = 0x8000_0000;
+/// The most positions a block takes: its length, at most [`SOFT_MAX_BLOCK_LENGTH`] and the ones
+/// a nice match covers past it, a match's length past its end, and room for a last vector.
+const NODES_CAPACITY: usize = SOFT_MAX_BLOCK_LENGTH + 2 * MAX_MATCH_LEN as usize + LANES;
+/// The lengths that the path search looks at together.
+const LANES: usize = 8;
+/// The cost to the end from a position past the block's end, as [`NearOptimal::to_end`] has it:
+/// too much for any path to use.
+const COST_PAST_END: u32 = 1 << 30;
 
 /// The slot of every offset, 1 to 32,768, for the path search's many lookups.
 static OFFSET_SLOT_FULL: [u8; 32769] = offset_slots_full();
@@ -66,6 +71,114 @@ pub(super) struct NearOptimalParams {
     pub(super) min_bits_to_use_nonfinal_path: u32,
     /// Blocks up to this long also get a path costed for the static codes.
     pub(super) max_len_to_optimize_static_block: usize,
+}
+
+/// What a cost is multiplied by to leave room for a length below it.
+const KEY: u32 = 512;
+/// The keys of the lengths, and the costs times [`KEY`] from the next position on, with room for a
+/// last vector.
+type Lengths = [u32; MAX_MATCH_LEN as usize + 1 + LANES];
+type Ends = [u32; MAX_MATCH_LEN as usize + LANES];
+
+/// The least key of a position's matches, and its match's offset. A key is the sum of its length's
+/// in `lengths`, the one in `ends` for where it ends, less one, and `add` for the offset, which
+/// `add` gives. The matches are in increasing order of length: each covers the lengths from one
+/// past the previous one's.
+#[inline(always)]
+fn least_key(
+    matches: &[LzMatch],
+    lengths: &Lengths,
+    ends: &Ends,
+    add: impl Fn(u16) -> u32,
+) -> (i32, u16) {
+    let mut least = (i32::MAX, 0);
+    let mut start = MIN_MATCH_LEN as usize;
+    for m in matches {
+        let add = add(m.offset);
+        let end = usize::from(m.length) + 1;
+        for (length, end) in lengths[start..end].iter().zip(&ends[start - 1..end - 1]) {
+            let key = length.wrapping_add(*end).wrapping_add(add) as i32;
+            if key < least.0 {
+                least = (key, m.offset);
+            }
+        }
+        start = end;
+    }
+    least
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    use super::{Ends, KEY, LANES, Lengths, LzMatch, MIN_MATCH_LEN};
+
+    /// [`super::least_key`], for eight lengths at a time.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn least_key(
+        matches: &[LzMatch],
+        lengths: &Lengths,
+        ends: &Ends,
+        add: impl Fn(u16) -> u32,
+    ) -> (i32, u16) {
+        // The first few of eight lanes, by where a load starts.
+        static FIRST: [i32; 2 * LANES] = {
+            let mut mask = [0; 2 * LANES];
+            let mut i = 0;
+            while i < LANES {
+                mask[i] = -1;
+                i += 1;
+            }
+            mask
+        };
+        let load = |a: &[i32; LANES]| {
+            // SAFETY: an array of 32 bytes.
+            unsafe { _mm256_loadu_si256(a.as_ptr().cast()) }
+        };
+        let load_costs = |a: &[u32]| {
+            let a: &[u32; LANES] = a.first_chunk().expect("padded");
+            // SAFETY: an array of 32 bytes.
+            unsafe { _mm256_loadu_si256(a.as_ptr().cast()) }
+        };
+        let most = _mm256_set1_epi32(i32::MAX);
+        let mut least = most;
+        let mut start = MIN_MATCH_LEN as usize;
+        for m in matches {
+            let add = _mm256_set1_epi32(add(m.offset) as i32);
+            let end = usize::from(m.length) + 1;
+            while start < end {
+                let keys = _mm256_add_epi32(
+                    load_costs(&lengths[start..]),
+                    load_costs(&ends[start - 1..]),
+                );
+                let first = &FIRST[LANES - (end - start).min(LANES)..];
+                let first = load(first.first_chunk().expect("two vectors"));
+                let keys = _mm256_blendv_epi8(most, _mm256_add_epi32(keys, add), first);
+                least = _mm256_min_epi32(least, keys);
+                start += LANES;
+            }
+            start = end;
+        }
+        let least = _mm_min_epi32(
+            _mm256_castsi256_si128(least),
+            _mm256_extracti128_si256::<1>(least),
+        );
+        let least = _mm_min_epi32(least, _mm_shuffle_epi32::<0b01_00_11_10>(least));
+        let least = _mm_min_epi32(least, _mm_shuffle_epi32::<0b10_11_00_01>(least));
+        let least = _mm_cvtsi128_si32(least);
+        // The first match of that length or longer.
+        let len = least as u32 % KEY;
+        let mut offset = 0;
+        for m in matches.iter().rev() {
+            offset = if u32::from(m.length) >= len {
+                m.offset
+            } else {
+                offset
+            };
+        }
+        (least, offset)
+    }
 }
 
 /// The cost model: what each literal, length and offset slot costs.
@@ -120,7 +233,12 @@ pub(super) struct NearOptimal {
     /// The matches at each position of the block so far, each position's followed by their
     /// count and the position's byte.
     cache: Vec<LzMatch>,
+    /// The best path's step from each position of the block.
     nodes: Vec<OptimumNode>,
+    /// Its cost from each position to the block's end, times [`KEY`], and modulo 2^32. The search
+    /// only compares positions that a match reaches from one place, whose costs differ by much
+    /// less than that.
+    to_end: Vec<u32>,
     costs: Costs,
     costs_saved: Costs,
     /// The previous block's split observations, to judge how far its costs carry over.
@@ -139,11 +257,14 @@ impl NearOptimal {
         cache.try_reserve_exact(CACHE_CAPACITY).ok()?;
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(NODES_CAPACITY).ok()?;
+        let mut to_end = Vec::new();
+        to_end.try_reserve_exact(NODES_CAPACITY).ok()?;
         Some(Self {
             trees: BinaryTrees::try_new()?,
             params,
             cache,
             nodes,
+            to_end,
             costs: Costs::zeroed(),
             costs_saved: Costs::zeroed(),
             prev_observations: [0; NUM_OBSERVATION_TYPES],
@@ -328,24 +449,14 @@ impl NearOptimal {
         let coder = &mut ctx.coder;
         coder.choose_all_literals(block);
         let only_lits_cost = coder.true_cost();
-        // Matches may reach past the block's end; the nodes there make that too costly.
-        self.nodes.clear();
-        self.nodes.resize(block_len + 1, OptimumNode::default());
-        self.nodes.resize(
-            block_len + MAX_MATCH_LEN as usize,
-            OptimumNode {
-                cost_to_end: COST_PAST_END,
-                item: 0,
-            },
-        );
+        self.clear_path(block_len);
 
         let mut static_cost = u32::MAX;
         if block_len <= self.params.max_len_to_optimize_static_block {
             self.costs_saved.clone_from(&self.costs);
             let (litlen, offset) = coder.fixed_lens();
             self.costs.set_from_lens(litlen, offset);
-            self.find_min_cost_path(ctx, block_len, cache_end);
-            static_cost = self.nodes[0].cost_to_end / BIT_COST + 7;
+            static_cost = self.find_min_cost_path(ctx, block_len, cache_end) / BIT_COST + 7;
             self.costs.clone_from(&self.costs_saved);
         }
 
@@ -398,50 +509,37 @@ impl NearOptimal {
             .flush_block(w, block, Body::Optimum(&self.nodes), is_final_block);
     }
 
+    /// Makes the path's arrays ready for a block of this length.
+    fn clear_path(&mut self, block_len: usize) {
+        self.nodes.clear();
+        self.nodes.resize(block_len, OptimumNode::default());
+        // Matches may reach past the block's end; the costs there are too high to use them.
+        self.to_end.clear();
+        self.to_end.resize(block_len + 1, 0);
+        self.to_end
+            .resize(block_len + MAX_MATCH_LEN as usize + LANES, COST_PAST_END);
+    }
+
     /// Finds the cheapest way to code the block under `self.costs`, from its end back to its
     /// start, using the cached matches (which end at `cache_end`); then counts the path's
-    /// symbols and builds codes for them.
-    fn find_min_cost_path(&mut self, ctx: &mut Ctx, block_len: usize, cache_end: usize) {
-        let (costs, nodes, cache) = (&self.costs, &mut self.nodes, &self.cache);
-        nodes[block_len].cost_to_end = 0;
-        let mut c = cache_end;
-        for i in (0..block_len).rev() {
-            c -= 1;
-            let header = cache[c];
-            let num_matches = usize::from(header.length);
-            let literal = u32::from(header.offset);
-            let mut best = costs.literal[literal as usize] + nodes[i + 1].cost_to_end;
-            let mut item = literal << OPTIMUM_OFFSET_SHIFT | 1;
-            if num_matches > 0 {
-                // The matches are in increasing order of length: each covers the lengths
-                // from one past the previous one's.
-                let mut len = MIN_MATCH_LEN as usize;
-                for m in &cache[c - num_matches..c] {
-                    let offset = u32::from(m.offset);
-                    let offset_cost =
-                        costs.offset_slot[usize::from(OFFSET_SLOT_FULL[offset as usize])];
-                    while len <= usize::from(m.length) {
-                        let cost = offset_cost + costs.length[len] + nodes[i + len].cost_to_end;
-                        if cost < best {
-                            best = cost;
-                            item = len as u32 | offset << OPTIMUM_OFFSET_SHIFT;
-                        }
-                        len += 1;
-                    }
-                }
-                c -= num_matches;
-            }
-            nodes[i] = OptimumNode {
-                cost_to_end: best,
-                item,
-            };
-        }
+    /// symbols and builds codes for them. Returns the path's cost.
+    fn find_min_cost_path(&mut self, ctx: &mut Ctx, block_len: usize, cache_end: usize) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        let cost = if has_avx2() {
+            // SAFETY: the CPU has AVX2.
+            unsafe { self.search_path_avx2(block_len, cache_end) }
+        } else {
+            self.search_path::<false>(block_len, cache_end)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let cost = self.search_path::<false>(block_len, cache_end);
+        let nodes = &self.nodes;
         // Count the path's symbols.
         let freqs = &mut ctx.coder.freqs;
         freqs.reset();
         let mut i = 0;
         while i < block_len {
-            let item = nodes[i].item;
+            let item = nodes[i].0;
             let (len, offset) = (item & OPTIMUM_LEN_MASK, item >> OPTIMUM_OFFSET_SHIFT);
             if len == 1 {
                 freqs.litlen[offset as usize] += 1;
@@ -453,6 +551,70 @@ impl NearOptimal {
         }
         freqs.litlen[END_OF_BLOCK] += 1;
         ctx.coder.make_codes();
+        cost
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    fn search_path_avx2(&mut self, block_len: usize, cache_end: usize) -> u32 {
+        self.search_path::<true>(block_len, cache_end)
+    }
+
+    /// The search of [`find_min_cost_path`](Self::find_min_cost_path). With `AVX2`, called only
+    /// where the CPU has it.
+    ///
+    /// Each choice is a key: its cost times [`KEY`], plus its length. The least key is the
+    /// cheapest choice, and the shortest of those.
+    #[inline(always)]
+    fn search_path<const AVX2: bool>(&mut self, block_len: usize, cache_end: usize) -> u32 {
+        let (costs, cache) = (&self.costs, &self.cache[..cache_end]);
+        let (nodes, to_end) = (&mut self.nodes[..block_len], &mut self.to_end[..]);
+        let literals = costs.literal.map(|cost| cost * KEY + 1);
+        let mut lengths: Lengths = [0; _];
+        for (len, (key, cost)) in lengths.iter_mut().zip(costs.length).enumerate() {
+            *key = cost * KEY + len as u32;
+        }
+        let offset_slots = costs.offset_slot.map(|cost| cost * KEY);
+        let mut total = 0u32;
+        let mut c = cache_end;
+        for (i, node) in nodes.iter_mut().enumerate().rev() {
+            c -= 1;
+            let header = cache[c];
+            let num_matches = usize::from(header.length);
+            let literal = header.offset;
+            // Costs relative to the next position's, as signed numbers.
+            let ends: &Ends = to_end[i + 1..].first_chunk().expect("padded");
+            let next = ends[0];
+            let mut best = literals[usize::from(literal) & 255] as i32;
+            let mut item = u32::from(literal) << OPTIMUM_OFFSET_SHIFT | 1;
+            if num_matches > 0 {
+                let matches = &cache[c - num_matches..c];
+                let add = |offset: u16| {
+                    let slot = OFFSET_SLOT_FULL[usize::from(offset)];
+                    offset_slots[usize::from(slot) & 31].wrapping_sub(next)
+                };
+                #[cfg(target_arch = "x86_64")]
+                let least = if AVX2 {
+                    // SAFETY: the caller's: the CPU has AVX2.
+                    unsafe { x86::least_key(matches, &lengths, ends, add) }
+                } else {
+                    least_key(matches, &lengths, ends, add)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let least = least_key(matches, &lengths, ends, add);
+                if least.0 < best {
+                    best = least.0;
+                    let len = best as u32 % KEY;
+                    item = len | u32::from(least.1) << OPTIMUM_OFFSET_SHIFT;
+                }
+                c -= num_matches;
+            }
+            let cost = best >> KEY.trailing_zeros();
+            total = total.wrapping_add_signed(cost);
+            to_end[i] = next.wrapping_add((cost as u32).wrapping_mul(KEY));
+            *node = OptimumNode(item);
+        }
+        total
     }
 
     /// The starting costs: libdeflate's defaults for the block's mix of literals and
@@ -566,6 +728,114 @@ mod tests {
     use super::*;
     use crate::deflate::Deflater;
 
+    /// The path search gives the cheapest path, the shortest step first among equals, with AVX2
+    /// and without: checked against the plainest search, over random matches and costs.
+    #[test]
+    fn paths_are_the_cheapest() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % below
+        };
+        let mut parser = NearOptimal::try_new(NearOptimalParams {
+            max_search_depth: 35,
+            nice_match_length: 75,
+            max_optim_passes: 2,
+            min_improvement_to_continue: 32,
+            min_bits_to_use_nonfinal_path: 32,
+            max_len_to_optimize_static_block: 0,
+        })
+        .expect("memory");
+        for round in 0..100 {
+            // From free to dear, so that equal costs are common, and rare.
+            let dearest = [1, 3, 40, 450][round % 4];
+            for cost in &mut parser.costs.literal {
+                *cost = random(dearest) as u32;
+            }
+            for cost in &mut parser.costs.length[3..] {
+                *cost = random(dearest) as u32;
+            }
+            for cost in &mut parser.costs.offset_slot {
+                *cost = random(dearest) as u32;
+            }
+            let block_len = 1 + random(5000);
+            let mut matches = Vec::new();
+            parser.cache.clear();
+            for _ in 0..block_len {
+                let mut here = Vec::new();
+                let mut length = 2;
+                for _ in 0..random(6) {
+                    let most = [3, 20, 80][random(3)];
+                    length += 1 + random(most);
+                    if length <= 258 {
+                        here.push((length, 1 + random(32_768)));
+                    }
+                }
+                let byte = random(256);
+                for &(length, offset) in &here {
+                    parser.cache.push(LzMatch {
+                        length: length as u16,
+                        offset: offset as u16,
+                    });
+                }
+                parser.cache.push(LzMatch {
+                    length: here.len() as u16,
+                    offset: byte as u16,
+                });
+                matches.push((byte, here));
+            }
+
+            let costs = &parser.costs;
+            let mut to_end = vec![0; block_len + 1];
+            let mut items = vec![0; block_len];
+            for i in (0..block_len).rev() {
+                let (byte, here) = &matches[i];
+                to_end[i] = costs.literal[*byte] + to_end[i + 1];
+                items[i] = (*byte as u32) << 9 | 1;
+                let mut first = 3;
+                for &(last, offset) in here {
+                    for len in first..=last.min(block_len - i) {
+                        let slot = usize::from(OFFSET_SLOT_FULL[offset]);
+                        let cost = costs.length[len] + costs.offset_slot[slot] + to_end[i + len];
+                        if cost < to_end[i] {
+                            to_end[i] = cost;
+                            items[i] = (offset as u32) << 9 | len as u32;
+                        }
+                    }
+                    first = last + 1;
+                }
+            }
+
+            let cache_end = parser.cache.len();
+            parser.clear_path(block_len);
+            let cost = parser.search_path::<false>(block_len, cache_end);
+            assert_eq!(cost, to_end[0], "round {round}");
+            assert!(
+                parser
+                    .nodes
+                    .iter()
+                    .map(|node| node.0)
+                    .eq(items.iter().copied())
+            );
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                parser.clear_path(block_len);
+                // SAFETY: the CPU has AVX2.
+                let cost = unsafe { parser.search_path_avx2(block_len, cache_end) };
+                assert_eq!(cost, to_end[0], "round {round}");
+                assert!(
+                    parser
+                        .nodes
+                        .iter()
+                        .map(|node| node.0)
+                        .eq(items.iter().copied())
+                );
+            }
+        }
+    }
+
     /// Inputs that fill the match cache and the nodes most: several soft maximum blocks of
     /// random bytes, of one byte repeated (nice matches covering most positions), of a short
     /// period, and of text-like data, compressed at level 12, leave both as they were
@@ -598,6 +868,7 @@ mod tests {
                 };
                 assert_eq!(n.cache.capacity(), CACHE_CAPACITY, "level {level}");
                 assert_eq!(n.nodes.capacity(), NODES_CAPACITY, "level {level}");
+                assert_eq!(n.to_end.capacity(), NODES_CAPACITY, "level {level}");
             }
         }
     }

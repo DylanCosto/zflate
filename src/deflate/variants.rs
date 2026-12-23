@@ -1,8 +1,8 @@
-//! Whether an input looks like part of a BCF or VCF file, for the experimental level 1.
+//! Whether an input looks like part of a BCF or VCF file, which have a parser of their own at level 1.
 //!
-//! The [fast parser](super::fast) looks for matches of seven bytes and puts half of the
-//! positions in its table. On variants that costs up to 15% in size against level 1, for a gain in
-//! speed that shrinks to nothing on large cohorts. How well an input compresses does not tell
+//! The [one for reads](super::fast) looks for matches of seven bytes and puts half of the
+//! positions in its table. On variants that costs up to 15% in size against libdeflate's level 1,
+//! for a gain in speed that shrinks to nothing on large cohorts. How well an input compresses does not tell
 //! them from Illumina's reads, for which the same trade is a good one, so this looks for the
 //! formats, in a sample of the bytes. It is a guess: a wrong one costs size or speed only.
 //!
