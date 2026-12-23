@@ -4,7 +4,7 @@ A pure-Rust DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) codec, porte
 [libdeflate](https://github.com/ebiggers/libdeflate) and tuned for genomics data, long reads
 first: the BGZF blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
-- **Faster than libdeflate on BAM**, on one core of an i5-12600K: 1.4 times at decompression, and
+- **Faster than libdeflate on BAM**, on one core of an Intel CPU: 1.4 times at decompression, and
   2.4 to 2.8 times at compression level 1 ([speed](#speed)).
 - **BGZF on every core**: the [`bgzf`](#bgzf-files) module reads and writes whole files, faster
   than `bgzip`.
@@ -148,9 +148,8 @@ libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)).
 
 ## Speed
 
-Measured in December 2026 on an Intel i5-12600K (AVX2, no AVX-512; 6 fast cores and 4 slow ones,
-16 hardware threads), on public files: Nanopore (ONT), PacBio HiFi and Illumina BAMs, a BCF, and a
-bgzipped VCF of the 1000 Genomes Project.
+Measured on an Intel CPU with AVX2 and 16 hardware threads, on public files: Nanopore (ONT),
+PacBio HiFi and Illumina BAMs, a BCF, and a bgzipped VCF of the 1000 Genomes Project.
 
 ### One core
 
@@ -195,13 +194,12 @@ decompression makes both take as long as the disk does.
 
 ### Other CPUs
 
-- On an AMD Ryzen 9 9950X, a tester reports level 1 at about 3 times the speed of libdeflate on
-  two PacBio and Nanopore BAMs, with output about 3% smaller, and decompression at about 1.4
-  times.
-- On an Intel Xeon Gold 5418Y and an Apple M4 Pro, see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md),
-  which has every file and level, including where zflate is slower. Most of it is older than the
-  branch-free decoder and the new level 1. On the M4 Pro, long-read BAMs decompress up to 1.5
-  times as fast as with libdeflate, two blocks at a time.
+- On an AMD CPU, a tester reports level 1 at about 3 times the speed of libdeflate on two PacBio
+  and Nanopore BAMs, with output about 3% smaller, and decompression at about 1.4 times.
+- For an Intel server CPU and 64-bit Arm, see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), which has
+  every file and level, including where zflate is slower. Most of it is older than the branch-free
+  decoder and the new level 1. On Arm, long-read BAMs decompress up to 1.5 times as fast as with
+  libdeflate, two blocks at a time.
 - [`docs/PERFORMANCE-LOG.md`](docs/PERFORMANCE-LOG.md) records how everything was measured, and
   every change tried on the way.
 
