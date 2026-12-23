@@ -370,7 +370,7 @@ impl Decompressor {
 ///
 /// Each level compresses as libdeflate's does, to within about 0.05% in size, except levels
 /// 2 to 5, which search less deeply and take no 3-byte matches, and what depends on the CPU.
-/// On BAM, BCF, VCF and FASTA files, level 5 is 21-77% faster than libdeflate's level 5, and its
+/// On BAM, BCF and VCF files, level 5 is 1.1 to 1.5 times as fast as libdeflate 1.27.1's, and its
 /// output is between 1% smaller and 1.5% larger. Other data can grow more (CRAM's gzip blocks of
 /// unaligned HiFi reads: 8.8%). Levels 3 and 4 give about libdeflate's size or less on BAM, but up
 /// to 3.4% and 6.9% more on FASTA, and on FASTQ and SAM text of long reads.
@@ -383,8 +383,8 @@ impl Decompressor {
 /// 1.5 times as fast. A compressor takes about 0.6 MB more.
 ///
 /// Level 1 there has two parsers of its own for these inputs. One is for BCF and VCF, or text with as
-/// many separators: 1.2 to 1.7 times as fast as level 1 elsewhere, and between 17% smaller and 1%
-/// larger. The other, for the rest, is made for long reads: 1.9 to 2.5 times as fast on them, and
+/// many separators: 1.2 to 1.8 times as fast as level 1 elsewhere, and between 17% smaller and
+/// 1.2% larger. The other, for the rest, is made for long reads: 1.9 to 2.5 times as fast on them, and
 /// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and parts of a file of
 /// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). Data that is
 /// not BAM can grow more: a CSV file by 7%, a program by 14% and a word list by 26%, and very
@@ -400,7 +400,7 @@ impl CompressionLevel {
     pub const FASTEST: Self = Self(1);
     /// The default: level 1, for speed on long reads. It was level 6, as libdeflate's and zlib's
     /// is, before zflate 1.1.0. Level 6 suits files that are kept rather than passed on: next to
-    /// it, level 1's long-read BAMs were 7% larger, Illumina BAM 19% to 20%, BCF 34% and a CSV file
+    /// it, level 1's long-read BAMs were 7% larger, Illumina BAM 19% to 20%, BCF 27% and a CSV file
     /// 44%.
     pub const DEFAULT: Self = Self::FASTEST;
     /// The most compression.

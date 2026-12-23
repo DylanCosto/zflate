@@ -4,8 +4,8 @@ A pure-Rust DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) codec, porte
 [libdeflate](https://github.com/ebiggers/libdeflate) and tuned for genomics data, long reads
 first: the BGZF blocks of BAM, BCF and bgzipped VCF files, and CRAM's gzip blocks.
 
-- **Faster than libdeflate on BAM**, on one core of an i5-12600K: 1.4 times at decompression, and
-  2.4 to 2.8 times at compression level 1 ([speed](#speed)).
+- **Faster than libdeflate 1.27.1 on BAM**, on one core of an Intel CPU with AVX2: 1.13 to 1.18 times at
+  decompression, and 2.2 to 2.8 times at compression level 1 ([speed](#speed)).
 - **BGZF on every core**: the [`bgzf`](#bgzf-files) module reads and writes whole files, faster
   than `bgzip`.
 - **libdeflate's API**: whole buffers in, whole buffers out, at levels 0 to 12.
@@ -117,7 +117,7 @@ What level 1 costs in size depends on the data. In blocks of 65,280 bytes, on a 
 | Illumina BAM | 20% larger |
 | A program file | 23% larger |
 | A list of words | 32% larger |
-| BCF | 34% larger |
+| BCF | 27% larger |
 | A CSV file | 44% larger |
 
 | Level | Method | Size against libdeflate's |
@@ -136,20 +136,12 @@ blocks, are compressed in other ways. What the bytes decompress to is the same o
 compressed bytes are not.
 
 *Levels 2 to 9* write each 2 KiB with matches or as literals alone, whichever is smaller: levels 2 to 5
-if the input looks like long reads, and levels 6 to 9 always. Against libdeflate 1.27's same level:
+if the input looks like long reads, and levels 6 to 9 always. A compressor takes about 0.6 MB more. The
+[table below](#every-level-against-libdeflate) has their sizes and speeds.
 
-| Level | Nanopore BAM: size | speed | HiFi BAM: size | speed |
-|---|---:|---:|---:|---:|
-| 2 | −0.5% | 1.5× | −10.0% | 1.5× |
-| 3 | −0.1% | 1.6× | −9.0% | 1.6× |
-| 4 | −3.9% | 1.0× | −9.1% | 1.2× |
-| 5 | −3.5% | 1.1× | −8.8% | 1.2× |
-| 6 | −3.6% | 1.1× | −8.7% | 1.1× |
-
-Levels 6 to 9 are also up to 1.1% smaller on Illumina BAM, BCF, VCF and text, but for Illumina BAM at
-level 6, 0.4% larger. A compressor takes about 0.6 MB more.
-
-*Level 1* has a parser of its own for long reads, unless the input looks like BCF or VCF. It has costs:
+*Level 1* has two parsers of its own there. One is for BCF and VCF, or text with as many separators:
+1.2 to 1.8 times as fast as the level 1 of other CPUs, and between 17% smaller and 1.2% larger. The
+other is for everything else, and made for long reads. It has costs:
 
 - Against the level 1 of other CPUs, long-read BAMs are 6–11% smaller, except one of Nanopore
   reads with binned qualities: 2% smaller as a whole, but 6% larger in the part timed. Illumina
@@ -158,48 +150,79 @@ level 6, 0.4% larger. A compressor takes about 0.6 MB more.
 - A compressor takes about 1.6 MB, not 1.06 MB.
 
 **Level 5** searches less deeply than libdeflate's and takes no 3-byte matches: on BAM, BCF and
-VCF it is 1.2–1.8 times as fast as libdeflate's level 5, at about the same size. Other data
+VCF it is 1.1–1.5 times as fast as libdeflate 1.27.1's level 5, at about the same size. Other data
 can grow more: CRAM's gzip blocks from unaligned HiFi reads came out 8.8% larger than
 libdeflate's level 5 ([benchmarks](docs/LONG-READ-CODECS.md)). Levels 3 and 4 work the same
-way with shallower searches. On FASTA, and on FASTQ and SAM text of long reads, level 4 was
-1.4–2 times as fast as libdeflate's and 4–7% larger
+way with shallower searches. On FASTA, and without AVX2 on FASTQ and SAM text of long reads,
+level 4 was 1.4–2 times as fast as libdeflate's and 4–7% larger
 ([results](docs/COMPRESSOR-PLAN.md#levels-3-and-4-parse-lazily-too)).
 
 **Levels 6–9** allocate 448 KiB of match tables per compressor on x86-64.
 
 ## Speed
 
-Measured in December 2026 on an Intel i5-12600K (AVX2, no AVX-512; 6 fast cores and 4 slow ones,
-16 hardware threads), on public files: Nanopore (ONT), PacBio HiFi and Illumina BAMs, a BCF, and a
-bgzipped VCF of the 1000 Genomes Project.
+Measured on an Intel CPU with AVX2 and without AVX-512, on public files: Nanopore (ONT), PacBio HiFi and
+Illumina BAMs, a BCF and a bgzipped VCF of one sample, and a BCF and a bgzipped VCF of the 1000 Genomes
+Project's many samples. The others are libdeflate 1.27.1, ISA-L 2.32.1, zlib-ng 2.3.3 and zlib-rs 0.6.10.
 
 ### One core
 
-Compression at level 1, in BGZF blocks. libdeflate is 1.26 and ISA-L is 2.32.1:
+Compression at level 1, in blocks of 64 KiB as BGZF's, in MiB/s. The fastest is in bold:
 
-| | zflate | libdeflate | ISA-L | zflate's size against libdeflate's | against ISA-L's |
-|---|---:|---:|---:|---:|---:|
-| ONT BAM | **671 MiB/s** | 237 | 518 | 8% smaller | 9% smaller |
-| HiFi BAM | **718 MiB/s** | 270 | 562 | 11% smaller | 14% smaller |
-| Illumina BAM | **940 MiB/s** | 398 | 780 | 9% larger | 1% larger |
+| | zflate | libdeflate | ISA-L | zlib-ng | zlib-rs | zflate's size against libdeflate's | against ISA-L's |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Nanopore BAM | **639** | 225 | 503 | 283 | 268 | 7.3% smaller | 8.7% smaller |
+| HiFi BAM | **717** | 266 | 544 | 355 | 331 | 11.6% smaller | 13.9% smaller |
+| Illumina BAM | **981** | 434 | 858 | 586 | 536 | 8.7% larger | 0.2% smaller |
+| BCF, one sample | 1154 | 795 | **1422** | 1127 | 989 | 5.6% smaller | 6.7% smaller |
+| VCF, one sample | 1183 | 777 | **1828** | 1135 | 977 | 17.8% smaller | 12.1% smaller |
+| BCF, cohort | 1288 | 477 | **1754** | 1515 | 1102 | 0.4% larger | 9.5% smaller |
+| VCF, cohort | 1761 | 926 | **2478** | 1737 | 1254 | 6.6% smaller | 16.3% smaller |
+| A program's source | 387 | 287 | **555** | 324 | 286 | 1.9% larger | 4.3% smaller |
 
 ISA-L also has AVX-512 code, which this CPU cannot run, so this says nothing about a CPU with
 AVX-512.
 
-Decompression of BGZF blocks:
+Decompression of BGZF blocks, in GiB/s:
 
-| | zflate | libdeflate | |
-|---|---:|---:|---:|
-| ONT BAM | **0.96 GiB/s** | 0.69 | 1.39× |
-| HiFi BAM | **1.14 GiB/s** | 0.82 | 1.39× |
-| Illumina BAM | **2.17 GiB/s** | 1.53 | 1.42× |
-| BCF | **4.39 GiB/s** | 4.07 | 1.08× |
-| Bgzipped VCF | **7.8 GiB/s** | 2.6 | 2.9× |
+| | zflate | libdeflate | ISA-L | zlib-ng | zlib-rs |
+|---|---:|---:|---:|---:|---:|
+| Nanopore BAM | **1.01** | 0.85 | 0.69 | 0.45 | 0.45 |
+| HiFi BAM | **1.15** | 1.02 | 0.77 | 0.51 | 0.49 |
+| Illumina BAM | **2.38** | 2.04 | 1.50 | 1.17 | 0.93 |
+| Nanopore BAM, by zflate at level 1 | **0.96** | 0.86 | 0.67 | 0.37 | 0.44 |
+| HiFi BAM, by zflate at level 1 | **1.15** | 1.03 | 0.78 | 0.41 | 0.48 |
+| BCF, one sample | **4.40** | 3.61 | 2.46 | 2.59 | 2.09 |
+| VCF, one sample | 4.94 | **4.95** | 4.02 | 3.27 | 2.64 |
+| BCF, cohort | **4.65** | 3.58 | 2.07 | 2.67 | 2.19 |
+| VCF, cohort | **7.36** | 4.96 | 3.73 | 4.88 | 1.88 |
+
+These speeds leave out the CRC.
+
+### Every level against libdeflate
+
+zflate's speed as a multiple of libdeflate 1.27.1's at the same level, and its size against
+libdeflate's, on a CPU with AVX2:
+
+| Level | Nanopore BAM | HiFi BAM | Illumina BAM | BCF | VCF | Source text |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 2.83×, −7.3% | 2.70×, −11.6% | 2.26×, +8.7% | 1.45×, −5.6% | 1.52×, −17.8% | 1.35×, +1.9% |
+| 2 | 1.53×, −0.5% | 1.52×, −10.0% | 1.01×, −1.6% | 1.22×, −3.5% | 1.24×, −8.2% | 0.96×, −2.2% |
+| 3 | 1.58×, −0.1% | 1.62×, −9.0% | 1.07×, −0.6% | 1.33×, −2.4% | 1.30×, −7.7% | 1.07×, −1.0% |
+| 4 | 1.06×, −3.9% | 1.20×, −9.1% | 1.13×, −0.4% | 1.37×, +3.3% | 1.29×, +1.5% | 1.02×, −0.8% |
+| 5 | 1.16×, −3.5% | 1.18×, −8.8% | 1.26×, +1.0% | 1.51×, +1.5% | 1.47×, +1.4% | 1.11×, +0.6% |
+| 6 | 1.06×, −3.6% | 1.12×, −8.7% | 1.12×, +0.4% | 1.35×, −0.8% | 1.35×, −0.2% | 1.08×, −0.1% |
+| 7 | 1.00×, −3.3% | 1.10×, −8.5% | 0.98×, −0.3% | 0.94×, −1.1% | 0.92×, −0.4% | 0.91×, −0.6% |
+| 8 | 1.00×, −2.9% | 1.08×, −8.3% | 0.99×, −0.2% | 0.94×, −1.1% | 0.94×, −0.4% | 0.97×, −0.6% |
+| 9 | 0.96×, −2.8% | 1.06×, −8.2% | 0.98×, −0.2% | 0.88×, −1.1% | 0.89×, −0.4% | 0.92×, −0.6% |
+| 10 | 0.94×, 0.0% | 0.92×, 0.0% | 0.91×, 0.0% | 0.90×, 0.0% | 0.89×, 0.0% | 0.91×, 0.0% |
+| 11 | 0.96×, 0.0% | 0.93×, 0.0% | 0.93×, 0.0% | 0.87×, 0.0% | 0.86×, 0.0% | 0.90×, 0.0% |
+| 12 | 0.93×, 0.0% | 0.90×, 0.0% | 0.91×, 0.0% | 0.82×, 0.0% | 0.80×, 0.0% | 0.84×, 0.0% |
 
 ### Whole files
 
-[`examples/bgzf.rs`](examples/bgzf.rs) against `bgzip -@` of htslib 1.24, which uses libdeflate:
-seconds for a BAM of 789 MB uncompressed (ONT) and one of 417 MB (HiFi), read from memory and
+[`examples/bgzf.rs`](examples/bgzf.rs) of zflate 1.1.0, whose decompression was slower than now, against
+`bgzip -@` of htslib 1.24, which uses libdeflate: seconds for a BAM of 789 MB uncompressed (ONT) and one of 417 MB (HiFi), read from memory and
 written to `/dev/null`.
 
 | | Threads | ONT: zflate | bgzip | HiFi: zflate | bgzip |
@@ -216,13 +239,12 @@ decompression makes both take as long as the disk does.
 
 ### Other CPUs
 
-- On an AMD Ryzen 9 9950X, a tester reports level 1 at about 3 times the speed of libdeflate on
+- On an AMD CPU, a tester reports an earlier zflate's level 1 at about 3 times the speed of libdeflate on
   two PacBio and Nanopore BAMs, with output about 3% smaller, and decompression at about 1.4
-  times.
-- On an Intel Xeon Gold 5418Y and an Apple M4 Pro, see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md),
-  which has every file and level, including where zflate is slower. Most of it is older than the
-  branch-free decoder and the new level 1. On the M4 Pro, long-read BAMs decompress up to 1.5
-  times as fast as with libdeflate, two blocks at a time.
+  times. The version of libdeflate was not reported.
+- On another Intel CPU and an Apple one, see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), which has every
+  file and level, including where zflate is slower. Most of it is older than the branch-free decoder and
+  the new levels 1 to 9, and against older versions of libdeflate.
 - [`docs/PERFORMANCE-LOG.md`](docs/PERFORMANCE-LOG.md) records how everything was measured, and
   every change tried on the way.
 
