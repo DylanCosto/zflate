@@ -889,7 +889,7 @@ mod x86 {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -926,6 +926,7 @@ mod tests {
     }
 
     /// The passes find the same blocks with AVX2 and without.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn portable_code_agrees() {
         if !has_avx2() {
