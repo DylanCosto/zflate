@@ -382,8 +382,9 @@ impl Decompressor {
 /// libdeflate's same level, and Nanopore ones 3-4%, or up to 0.5% at levels 2 and 3, which are about
 /// 1.5 times as fast. A compressor takes about 0.6 MB more.
 ///
-/// Level 1 there has a faster parser for those of
-/// these inputs that do not look like BCF or VCF. On long reads that is 1.9 to 2.5 times as fast, and
+/// Level 1 there has two parsers of its own for these inputs. One is for BCF and VCF, or text with as
+/// many separators: 1.2 to 1.7 times as fast as level 1 elsewhere, and between 17% smaller and 1%
+/// larger. The other, for the rest, is made for long reads: 1.9 to 2.5 times as fast on them, and
 /// mostly 6-11% smaller, but Illumina reads come out about 9% larger, and parts of a file of
 /// Nanopore reads with binned qualities up to 6% (the whole file was 2% smaller). Data that is
 /// not BAM can grow more: a CSV file by 7%, a program by 14% and a word list by 26%, and very

@@ -7,6 +7,14 @@
   HiFi reads. On long-read BAM written by htslib it is 1.04 to 1.05 times as fast. The decoder's tables
   are now built with vectors, and blocks that are nearly all literals have a loop of their own. A
   `Decompressor` takes about 50 KB more memory there.
+- Level 1 has a parser of its own for BCF and VCF, or text with as many separators, on x86-64 CPUs with
+  AVX2 and for inputs up to 65,535 bytes. Against 1.1.0's level 1:
+  - Files of one sample are 1.6 to 1.7 times as fast, and 5% (BCF) and 17% (VCF) smaller.
+  - Of a large cohort, BCF is 1.2 times as fast and 0.6% larger, and VCF 1.3 times and 7% smaller.
+  - A program's source is 1.3 times as fast and 0.9% larger. FASTQ of Illumina reads is 1.5 times as fast
+    and 4% smaller.
+
+  Reads in BAM are compressed as before, to the same bytes.
 - Levels 2 to 9 write smaller long-read BAM on x86-64 CPUs with AVX2, for inputs up to 65,535 bytes,
   such as BGZF blocks. Each 2 KiB of a block is written with matches or as literals alone, whichever is
   smaller, as level 1 does, and at levels 2 and 3 what looks better as literals is not searched. Against

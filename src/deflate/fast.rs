@@ -27,6 +27,8 @@
 //!
 //! The portable and the AVX2 code give the same output.
 
+mod blocks;
+mod quick;
 #[cfg(target_arch = "x86_64")]
 pub(super) mod searched;
 
@@ -35,7 +37,7 @@ use crate::alloc::{Aligned, try_aligned_array, try_boxed_array};
 use super::{
     bitstream::BitWriter,
     block::{BlockCoder, Body},
-    matchfinder::{HASH_MULTIPLIER, SMALL_INPUT_MAX, lz_extend},
+    matchfinder::{HASH_MULTIPLIER, SMALL_INPUT_MAX, WINDOW_SIZE, lz_extend},
     split::MIN_BLOCK_LENGTH,
     tables::{
         END_OF_BLOCK, FIRST_LEN_SYM, MAX_MATCH_LEN, MIN_MATCH_LEN, NUM_LITERALS, NUM_LITLEN_SYMS,
@@ -105,7 +107,7 @@ pub(super) struct Chunk {
     /// whole chunk's; above, a chunk's last match may have some of the next one's.
     pub(super) begin: usize,
     pub(super) bytes: usize,
-    /// Whether [`searched`] may still choose otherwise about `literal`.
+    /// Whether `searched` may still choose otherwise about `literal`.
     #[cfg(target_arch = "x86_64")]
     open: bool,
 }
@@ -708,17 +710,26 @@ mod x86 {
     #[inline]
     pub(super) fn common_prefix(a: &[u8; COMPARED], b: &[u8; COMPARED]) -> usize {
         let equal = |i: usize| {
-            let (a, b) = (&a.as_chunks::<32>().0[i], &b.as_chunks::<32>().0[i]);
-            // SAFETY: each load reads its array's 32 bytes; this is AVX2, which the caller has.
-            let equal = unsafe {
-                _mm256_cmpeq_epi8(
-                    _mm256_loadu_si256(a.as_ptr().cast()),
-                    _mm256_loadu_si256(b.as_ptr().cast()),
-                )
-            };
-            u64::from(_mm256_movemask_epi8(equal) as u32)
+            u64::from(equal_bytes(
+                &a.as_chunks::<32>().0[i],
+                &b.as_chunks::<32>().0[i],
+            ))
         };
         (!(equal(0) | equal(1) << 32)).trailing_zeros() as usize
+    }
+
+    /// A bit for each byte, set where `a` and `b` agree.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn equal_bytes(a: &[u8; 32], b: &[u8; 32]) -> u32 {
+        // SAFETY: each load reads its array's 32 bytes.
+        let equal = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(a.as_ptr().cast()),
+                _mm256_loadu_si256(b.as_ptr().cast()),
+            )
+        };
+        _mm256_movemask_epi8(equal) as u32
     }
 
     /// Writes the literals as tokens. The compiler does not vectorize the portable loop once

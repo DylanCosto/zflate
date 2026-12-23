@@ -297,7 +297,7 @@ fn fast_level_1_edges() {
 
 /// Lines as in a VCF of 500 genotypes, four bytes each and one in 150 not `0|0`. A hash table of
 /// odd positions only made this three times as large as level 1 does. The separators are not
-/// VCF's, with which the ordinary level 1 would get them.
+/// VCF's, with which the parser for variants would get them.
 #[cfg(feature = "fast-level1")]
 #[test]
 fn fast_level_1_finds_genotypes() {
@@ -329,11 +329,11 @@ fn fast_level_1_finds_genotypes() {
     );
 }
 
-/// Variants get the ordinary level 1 from the experimental one, and reads do not, whatever came
-/// before: each output is the same from a new compressor.
+/// Variants have a parser of their own in the experimental level 1. Whatever came before, each
+/// output is the same from a new compressor, and variants' are smaller than from the ordinary one.
 #[cfg(feature = "fast-level1")]
 #[test]
-fn fast_level_1_leaves_variants_to_level_1() {
+fn fast_level_1_on_variants_and_reads() {
     let mut rng = Rng(0xBB67_AE85_84CA_A73B);
     let mut vcf = Vec::new();
     while vcf.len() < 65_280 {
@@ -374,7 +374,11 @@ fn fast_level_1_leaves_variants_to_level_1() {
             out == output(&mut new_fast(), data),
             "depends on earlier inputs"
         );
-        assert_eq!(out == ordinary, data == &vcf);
+        assert!(out != ordinary);
+        if data == &vcf {
+            let lens = [out.len(), ordinary.len()];
+            assert!(lens[0] < lens[1], "{lens:?}");
+        }
     }
 }
 

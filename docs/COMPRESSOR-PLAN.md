@@ -364,7 +364,8 @@ Without AVX2 (the portable code, on the same x86-64 CPU) it is 0.75–1.18 times
 on long-read BAMs, 0.79–0.87 on Illumina's and 0.35–0.62 on variants. A compressor takes about
 1.6 MB, against 1.06 for level 1.
 
-**BCF and VCF go to the ordinary level 1.** On them the fast parser's output is up to 15% larger
+**BCF and VCF went to the ordinary level 1**, until they got a parser of their own
+([below](#a-level-1-for-bcf-and-vcf)). On them the fast parser's output is up to 15% larger
 than level 1's, and on large cohorts it is no faster. `variants.rs` looks at 256 pieces of 8 bytes,
 evenly spaced, and gives the block to level 1 if they look like either format. The choice depends
 on the block alone. It takes about 0.4–1.1% of the parser's time on BAM, where it mostly stops
@@ -524,7 +525,7 @@ either is all literals, and 2,500 (`MATCHED_SPLIT_COST`) where both have matches
 the second, PacBio output is another 0.2–0.4% smaller, but single runs on `pb.safe` were slower
 than ISA-L; at 500 and 1,000, it is 2% smaller, and `pb.safe` no faster than ISA-L.
 
-**Not done:** a fast parser for variant files; other CPUs; AVX-512; NEON; a lazy parse, which the
+**Not done:** other CPUs; AVX-512; NEON; a lazy parse, which the
 first version had (0.4–1.7% smaller, 11–17% slower).
 
 ### Levels 3 and 4 parse lazily too
@@ -575,5 +576,37 @@ libdeflate lowers its minimum match length for shallow searches, to 5 bytes belo
 With that rule, 4 KB of random bases came out 10% larger at levels 3 and 4, so the lazy parser
 takes the minimum for a depth of at least 10.
 
-Level 2 (greedy, 6, 10) is unchanged. The lazy parser at (4, 1, 30) beat it on most files in the
-tuning sweep, which is worth a look of its own.
+### Level 2 too, and matches or literals at levels 2 to 9
+
+Level 2 (greedy, 6, 10) became lazy at (4, 1, 30): 1.07 to 1.24 times as fast on Illumina BAM, BCF,
+VCF and program text, and 1.6% to 8.2% smaller. The greedy parser is gone.
+
+With AVX2, levels 2 to 9 then took over level 1's choice between matches and literals for each
+2 KiB, in [`searched.rs`](../src/deflate/fast/searched.rs), because level 1's long-read BAMs were
+smaller than those of levels 2 to 5. Its figures are in the changelog. What was tried:
+
+- The choice by the entropy of each chunk's symbols, then again under the block's own codes.
+- Level 1's guess, before any search, at levels 2 and 3: chunks that look better as literals are
+  not searched, which is where the speed on long reads comes from.
+- Block ends by dynamic programming at levels 7 to 9, with ends only every 256 symbols: without
+  that limit, VCF took up to 24% longer.
+- For levels 2 to 5, only inputs that look like long reads: on others level 5 became
+  slower for little, and VCF grew.
+- A bias towards matches in the choice, and a greedy parse at level 5: dropped.
+
+### A level 1 for BCF and VCF
+
+The fast parser looks for a match at every position, which pays on BAM. BCF and VCF compress 10 to
+40 times: nearly all of it is in matches, and the time goes to finding the longest quickly.
+[`quick.rs`](../src/deflate/fast/quick.rs) goes from match to match:
+
+- A table of 4,096 entries, cleared for each block, each with the latest two positions with the
+  same hash of five bytes, in one word. Both are compared, 32 bytes at a time with AVX2.
+- One step of look-ahead for matches shorter than 16 bytes: 1% to 4% smaller, and up to 6% slower.
+- Three positions near each match's end go in the table too. A cohort's VCF takes four bytes for a
+  genotype, so an allele can be at any of four phases from the last like it. Only with the position
+  four back from the end is the output smaller than libdeflate's level 1.
+- Blocks as at levels 2 to 6, from chunks of 2 KiB with their symbols counted.
+
+With four bytes in the hash, a single-sample VCF was 2.3% larger. With a table of 8,192 entries, an
+early version's output was 2% larger than with 4,096: what it finds more is farther back.

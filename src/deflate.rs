@@ -32,8 +32,8 @@ enum Strategy {
     Stored,
     /// Level 1 on CPUs without AVX2.
     Fastest(HashTable),
-    /// Level 1 on those with it: the fast parser for short inputs that do not look like
-    /// variants, and the same as [`Self::Fastest`] for the rest.
+    /// Level 1 on those with it: a parser for short inputs that look like variants, one for other
+    /// short inputs, and the same as [`Self::Fastest`] for long ones.
     #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
     FastShort(fast::Fast, HashTable),
     /// Levels 2 to 5: lazy, but taking no 3-byte matches, and so keeping no 3-byte hash table. On
@@ -250,10 +250,12 @@ impl Deflater {
                 parse::compress_fastest(table, ctx, seqs(), params.nice_match_length, data, &mut w);
             }
             #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
-            Strategy::FastShort(fast, _)
-                if data.len() <= SMALL_INPUT_MAX && !variants::look_like_variants(data) =>
-            {
-                fast.compress(&mut ctx.coder, data, &mut w);
+            Strategy::FastShort(fast, _) if data.len() <= SMALL_INPUT_MAX => {
+                if variants::look_like_variants(data) {
+                    fast.compress_quick(&mut ctx.coder, data, &mut w);
+                } else {
+                    fast.compress(&mut ctx.coder, data, &mut w);
+                }
             }
             #[cfg(any(target_arch = "x86_64", feature = "fast-level1"))]
             Strategy::FastShort(_, table) => {
