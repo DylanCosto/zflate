@@ -63,6 +63,10 @@ impl Freqs {
         self.offset.fill(0);
     }
 
+    pub(super) fn literals(&self) -> &[u32; NUM_LITERALS] {
+        self.litlen.first_chunk().expect("the literals come first")
+    }
+
     #[inline(always)]
     pub(super) fn add_literal(&mut self, lit: u8) {
         self.litlen[usize::from(lit)] += 1;
@@ -728,7 +732,7 @@ mod tokens {
     use super::{Codes, packed, unpacked};
     use crate::deflate::{
         bitstream::BitWriter,
-        fast::{CHUNK, Chunk, NO_OFFSET, TOKEN_EXTRA_SHIFT, TOKEN_SLOT_SHIFT, TOKEN_SYMS, Token},
+        fast::{Chunk, NO_OFFSET, TOKEN_EXTRA_SHIFT, TOKEN_SLOT_SHIFT, TOKEN_SYMS, Token},
         tables::{
             FIRST_LEN_SYM, LENGTH_EXTRA_BITS, LENGTH_SLOT_BASE, MAX_LITLEN_CODEWORD_LEN,
             MIN_MATCH_LEN, NUM_LITERALS, OFFSET_EXTRA_BITS,
@@ -815,9 +819,10 @@ mod tokens {
                 *entry = u64::from(codeword).rotate_right(u32::from(len)) | u64::from(len);
             }
         }
-        for (chunk, data) in chunks.iter().zip(data.chunks(CHUNK)) {
+        let begin = chunks[0].begin;
+        for chunk in chunks {
             match chunk.tokens() {
-                None => write_literals(w, &at_top, data),
+                None => write_literals(w, &at_top, &data[chunk.begin - begin..][..chunk.bytes]),
                 Some(tokens) => {
                     #[cfg(target_arch = "x86_64")]
                     let tokens = if AVX2 {
@@ -840,9 +845,7 @@ mod tokens {
         const _: () = assert!(4 * MAX_LITLEN_CODEWORD_LEN + 7 <= 63);
         // A local writer stays in registers.
         let mut local = std::mem::replace(w, BitWriter::new(&mut []));
-        // Literal chunks are whole, so nothing is left over.
         let (fours, rest) = data.as_chunks::<4>();
-        debug_assert!(rest.is_empty());
         for four in fours {
             // Each codeword pushes the earlier ones down from the top, and the lengths below
             // them out; a shift by an entry takes its low 6 bits, the length. The lengths add
@@ -855,6 +858,12 @@ mod tokens {
             }
             let len = len & 63;
             local.add_long(bits >> (64 - len), len);
+            local.flush();
+        }
+        for &literal in rest {
+            let entry = literals[usize::from(literal)];
+            let len = entry as u32 & 63;
+            local.add_long((entry & !63).rotate_left(len), len);
             local.flush();
         }
         *w = local;

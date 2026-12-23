@@ -566,6 +566,17 @@ impl<const N: usize> Chains<N> {
         }
     }
 
+    /// The hashes for a search at `pos`, for a parser that did not come from the position before.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn hashes_at<const FIND3: bool>(data: &[u8], pos: usize) -> [usize; 2] {
+        if data.len() - pos >= 4 {
+            Self::hashes::<FIND3>(load_u32(data, pos))
+        } else {
+            [0; 2]
+        }
+    }
+
     /// The 3-byte (with `FIND3`; else 0) and 4-byte hashes of `seq`'s bytes.
     #[inline(always)]
     fn hashes<const FIND3: bool>(seq: u32) -> [usize; 2] {

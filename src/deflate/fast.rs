@@ -27,6 +27,9 @@
 //!
 //! The portable and the AVX2 code give the same output.
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod searched;
+
 use crate::alloc::{Aligned, try_aligned_array, try_boxed_array};
 
 use super::{
@@ -96,8 +99,15 @@ pub(super) struct Chunk {
     tokens: [Token; CHUNK + RUN],
     len: usize,
     slots: [u32; NUM_OFFSET_SYMS],
-    /// Whether the chunk, a whole one, is all literals. It then has no tokens.
+    /// Whether the chunk is all literals. Its tokens, if it has any, are then not used.
     literal: bool,
+    /// The bytes that it stands for: where they start, and how many. At level 1, always the
+    /// whole chunk's; above, a chunk's last match may have some of the next one's.
+    pub(super) begin: usize,
+    pub(super) bytes: usize,
+    /// Whether [`searched`] may still choose otherwise about `literal`.
+    #[cfg(target_arch = "x86_64")]
+    open: bool,
 }
 
 impl Chunk {
@@ -117,6 +127,9 @@ pub(super) struct Fast {
     hits: Box<Aligned<u8, { PADDED / 8 }>>,
     chunks: Box<[Chunk; NUM_CHUNKS]>,
     counts: Box<[Counts; NUM_CHUNKS]>,
+    /// The counts of the choice not taken, for the chunks that are open.
+    #[cfg(target_arch = "x86_64")]
+    others: Box<[Counts; NUM_CHUNKS]>,
 }
 
 impl Fast {
@@ -131,8 +144,14 @@ impl Fast {
                 len: 0,
                 slots: [0; NUM_OFFSET_SYMS],
                 literal: false,
+                begin: 0,
+                bytes: 0,
+                #[cfg(target_arch = "x86_64")]
+                open: false,
             })?,
             counts: try_boxed_array([0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS])?,
+            #[cfg(target_arch = "x86_64")]
+            others: try_boxed_array([0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS])?,
         })
     }
 
@@ -164,9 +183,28 @@ impl Fast {
         let len = data.len();
         assert!((1..=SMALL_INPUT_MAX).contains(&len), "{len} bytes");
         self.find::<AVX2>(data);
+        self.mark_literals::<AVX2>(len);
         let chunks = &mut self.chunks[..len.div_ceil(CHUNK)];
-        for (i, chunk) in chunks.iter_mut().enumerate() {
+        parse::<AVX2>(&self.input, &self.offsets, &self.hits, chunks, len);
+        for (i, (chunk, counts)) in chunks.iter().zip(self.counts.iter_mut()).enumerate() {
+            match chunk.tokens() {
+                Some(tokens) => count_tokens(tokens, &chunk.slots, counts),
+                None => {
+                    let literals: Option<&[u8; CHUNK]> = self.input[i * CHUNK..].first_chunk();
+                    count_literals(literals.expect("a whole chunk"), counts);
+                }
+            }
+        }
+        self.blocks(coder, data, w);
+    }
+
+    /// Marks the chunks of the `len` bytes that [`find`](Self::find) has been over that look better
+    /// as literals.
+    #[inline(always)]
+    fn mark_literals<const AVX2: bool>(&mut self, len: usize) {
+        for (i, chunk) in self.chunks[..len.div_ceil(CHUNK)].iter_mut().enumerate() {
             let start = i * CHUNK;
+            (chunk.begin, chunk.bytes) = (start, CHUNK.min(len - start));
             chunk.literal = start + CHUNK <= len
                 && better_literal::<AVX2>(
                     self.input[start..].first_chunk().expect("a whole chunk"),
@@ -174,17 +212,6 @@ impl Fast {
                     self.hits[start / 8..].first_chunk().expect("a whole chunk"),
                 );
         }
-        parse::<AVX2>(&self.input, &self.offsets, &self.hits, chunks, len);
-        for (i, (chunk, counts)) in chunks.iter().zip(self.counts.iter_mut()).enumerate() {
-            match chunk.tokens() {
-                Some(tokens) => count_tokens(tokens, &chunk.slots, counts),
-                None => {
-                    let literals = self.input[i * CHUNK..].first_chunk();
-                    count_literals(literals.expect("a whole chunk"), counts);
-                }
-            }
-        }
-        self.blocks(coder, data, w);
     }
 
     /// Copies the input, and finds each position's candidate: the latest inserted position
@@ -195,7 +222,8 @@ impl Fast {
         let len = data.len();
         // An empty entry reads as position 0 with tag 0, which the parser checks as any other.
         self.table.fill(0);
-        self.input[len..].fill(0);
+        // No load that starts in the input goes further.
+        self.input[len..][..PADDING].fill(0);
         #[cfg(target_arch = "x86_64")]
         if AVX2 {
             // SAFETY: the caller's: the CPU has AVX2.
@@ -618,12 +646,13 @@ fn count_tokens(tokens: &[Token], slots: &[u32; NUM_OFFSET_SYMS], counts: &mut C
     debug_assert_eq!(counts[END_OF_BLOCK], 0, "`finish_block_quick` counts it");
 }
 
-/// Counts the bytes of a chunk of literals.
+/// Counts the bytes of a chunk of literals, fewer than 65,536.
 #[inline(always)]
-fn count_literals(literals: &[u8; CHUNK], counts: &mut Counts) {
+fn count_literals(literals: &[u8], counts: &mut Counts) {
     // Four tables, so that a repeated byte does not wait for its own last count.
     let [mut a, mut b, mut c, mut d] = [[0u16; 256]; 4];
-    for eight in literals.as_chunks::<8>().0 {
+    let (eights, rest) = literals.as_chunks::<8>();
+    for eight in eights {
         let x = u64::from_le_bytes(*eight);
         let byte = |i: usize| usize::from((x >> (8 * i)) as u8);
         for i in [0, 4] {
@@ -632,6 +661,9 @@ fn count_literals(literals: &[u8; CHUNK], counts: &mut Counts) {
             c[byte(i + 2)] += 1;
             d[byte(i + 3)] += 1;
         }
+    }
+    for &byte in rest {
+        a[usize::from(byte)] += 1;
     }
     counts.fill(0);
     for (i, count) in counts[..NUM_LITERALS].iter_mut().enumerate() {
@@ -850,40 +882,50 @@ mod x86 {
 mod tests {
     use super::*;
 
+    /// Calls `random(below)` for numbers under `below`.
+    pub(super) fn random() -> impl FnMut(usize) -> usize {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        move |below| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % below
+        }
+    }
+
+    /// Copies from near and far, between runs, some of them long, of few or many different bytes.
+    pub(super) fn copies_and_runs(random: &mut impl FnMut(usize) -> usize, runs: usize) -> Vec<u8> {
+        let len = 1 + random(SMALL_INPUT_MAX);
+        let mut data = Vec::with_capacity(len + 5000);
+        while data.len() < len {
+            let symbols = [2, 4, 20, 256][random(4)];
+            for _ in 0..random(runs) {
+                data.push(random(symbols) as u8);
+            }
+            if !data.is_empty() {
+                let farthest = data.len().min([9, 40_000][random(2)]);
+                let offset = 1 + random(farthest);
+                for _ in 0..random(400) {
+                    data.push(data[data.len() - offset]);
+                }
+            }
+        }
+        data.truncate(len);
+        data
+    }
+
     /// The passes find the same blocks with AVX2 and without.
     #[test]
     fn portable_code_agrees() {
         if !has_avx2() {
             return;
         }
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut random = |below: usize| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 20) as usize % below
-        };
+        let mut random = random();
         let mut fast = Fast::try_new().expect("memory");
         let mut portable = Fast::try_new().expect("memory");
         for round in 0..200 {
-            // Copies from near and far, between runs of few or many different bytes.
-            let len = 1 + random(SMALL_INPUT_MAX);
-            let mut data = Vec::with_capacity(len + 5000);
-            while data.len() < len {
-                let symbols = [2, 4, 20, 256][random(4)];
-                for _ in 0..random([30, 5000][round % 2]) {
-                    data.push(random(symbols) as u8);
-                }
-                if !data.is_empty() {
-                    let farthest = data.len().min([9, 40_000][random(2)]);
-                    let offset = 1 + random(farthest);
-                    for _ in 0..random(400) {
-                        data.push(data[data.len() - offset]);
-                    }
-                }
-            }
-            data.truncate(len);
-            let mut outs = [(); 2].map(|()| vec![0; crate::deflate_compress_bound(len)]);
+            let data = copies_and_runs(&mut random, [30, 5000][round % 2]);
+            let mut outs = [(); 2].map(|()| vec![0; crate::deflate_compress_bound(data.len())]);
             let [a, b] = &mut outs;
             let (mut a, mut b) = (BitWriter::new(a), BitWriter::new(b));
             fast.compress(&mut BlockCoder::new(), &data, &mut a);

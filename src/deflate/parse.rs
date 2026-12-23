@@ -6,7 +6,7 @@ use crate::alloc::try_boxed_array;
 
 use super::{
     bitstream::BitWriter,
-    block::{BlockCoder, Body, Freqs, Sequence},
+    block::{BlockCoder, Body, Sequence},
     matchfinder::{Chains, HashTable, Match, SMALL_INPUT_MAX, TABLE_REQUIRED_BYTES},
     split::{MIN_BLOCK_LENGTH, SplitStats},
     tables::{MAX_MATCH_LEN, MIN_MATCH_LEN, NUM_LITERALS, offset_slot},
@@ -205,10 +205,12 @@ pub(super) fn calculate_min_match_len(data: &[u8], max_search_depth: u32) -> u32
     choose_min_match_len(num_used, max_search_depth)
 }
 
-/// [`choose_min_match_len`] from the literals chosen so far, counting those used more than
-/// once in 1024 literals.
-fn recalculate_min_match_len(freqs: &Freqs, max_search_depth: u32) -> u32 {
-    let literals = &freqs.litlen[..NUM_LITERALS];
+/// [`choose_min_match_len`] from the counts of the literals chosen so far, for those used more
+/// than once in 1024 literals.
+pub(super) fn recalculate_min_match_len(
+    literals: &[u32; NUM_LITERALS],
+    max_search_depth: u32,
+) -> u32 {
     let cutoff = literals.iter().sum::<u32>() >> 10;
     let num_used = literals.iter().filter(|&&f| f > cutoff).count() as u32;
     choose_min_match_len(num_used, max_search_depth)
@@ -216,7 +218,7 @@ fn recalculate_min_match_len(freqs: &Freqs, max_search_depth: u32) -> u32 {
 
 /// The integer log2 of a nonzero offset.
 #[inline(always)]
-fn bsr32(x: u32) -> i32 {
+pub(super) fn bsr32(x: u32) -> i32 {
     31 - x.leading_zeros() as i32
 }
 
@@ -337,8 +339,8 @@ pub(super) fn compress_lazy<
             // Revisit the minimum length from the literals chosen, each time the block
             // doubles.
             if pos >= next_recalc_min_len {
-                min_len =
-                    recalculate_min_match_len(&b.ctx.coder.freqs, min_len_depth).max(shortest);
+                min_len = recalculate_min_match_len(b.ctx.coder.freqs.literals(), min_len_depth)
+                    .max(shortest);
                 next_recalc_min_len += (end - next_recalc_min_len).min(pos - start);
             }
             clamp_lens(&mut max_len, &mut nice_len, end - pos);

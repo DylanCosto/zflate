@@ -112,29 +112,45 @@ What level 1 costs in size depends on the data. In blocks of 65,280 bytes, on a 
 
 | Data | Level 1 against level 6 |
 |---|---:|
-| PacBio HiFi BAM | 1% smaller |
-| Nanopore BAM | 3% larger |
+| PacBio HiFi BAM | 7% larger |
+| Nanopore BAM | 7% larger |
 | Illumina BAM | 20% larger |
 | A program file | 23% larger |
 | A list of words | 32% larger |
-| BCF | 33% larger |
+| BCF | 34% larger |
 | A CSV file | 44% larger |
 
 | Level | Method | Size against libdeflate's |
 |---|---|---|
 | 0 | stored blocks | the same |
 | 1 | hash table, greedy | within 0.1%, slightly smaller; with AVX2, see below |
-| 2 | hash chains, lazy, tuned for speed | −1.6% on Illumina BAM, −8% to −3% on BCF and VCF |
+| 2 | hash chains, lazy, tuned for speed | −1.6% on Illumina BAM, −8% to −3% on BCF and VCF; long reads: see below |
 | 3 | hash chains, lazy, tuned for speed | −1.3% to +0.1% on BAM, −8% to +2.2% on BCF and VCF |
-| 4 | hash chains, lazy, tuned for speed | −0.9% to +0.1% on BAM, −0.6% to +3.1% on BCF and VCF |
+| 4 | hash chains, lazy, tuned for speed | −0.9% to +0.1% on BAM, −0.6% to +3.3% on BCF and VCF |
 | 5 | hash chains, lazy, tuned for speed | −1% to +1.5% on BAM, BCF and VCF |
-| 6–9 | hash chains, lazy | within 0.05% |
+| 6–9 | hash chains, lazy | within 0.05%; with AVX2, see below |
 | 10–12 | near-optimal parsing | within 0.05% |
 
-**Level 1 depends on the CPU.** On x86-64 CPUs with AVX2 it has a parser for long reads, for inputs
-up to 65,535 bytes, such as BGZF blocks, unless they look like BCF or VCF. It has costs:
+**Levels 1 to 9 depend on the CPU.** On x86-64 CPUs with AVX2, inputs up to 65,535 bytes, such as BGZF
+blocks, are compressed in other ways. What the bytes decompress to is the same on every CPU, but the
+compressed bytes are not.
 
-- The compressed bytes depend on the CPU. What they decompress to does not.
+*Levels 2 to 9* write each 2 KiB with matches or as literals alone, whichever is smaller: levels 2 to 5
+if the input looks like long reads, and levels 6 to 9 always. Against libdeflate 1.27's same level:
+
+| Level | Nanopore BAM: size | speed | HiFi BAM: size | speed |
+|---|---:|---:|---:|---:|
+| 2 | −0.5% | 1.5× | −10.0% | 1.5× |
+| 3 | −0.1% | 1.6× | −9.0% | 1.6× |
+| 4 | −3.9% | 1.0× | −9.1% | 1.2× |
+| 5 | −3.5% | 1.1× | −8.8% | 1.2× |
+| 6 | −3.6% | 1.1× | −8.7% | 1.1× |
+
+Levels 6 to 9 are also up to 1.1% smaller on Illumina BAM, BCF, VCF and text, but for Illumina BAM at
+level 6, 0.4% larger. A compressor takes about 0.6 MB more.
+
+*Level 1* has a parser of its own for long reads, unless the input looks like BCF or VCF. It has costs:
+
 - Against the level 1 of other CPUs, long-read BAMs are 6–11% smaller, except one of Nanopore
   reads with binned qualities: 2% smaller as a whole, but 6% larger in the part timed. Illumina
   BAM is about 9% larger, a CSV file 7%, a program 14% and a list of words 26%. Very repetitive
