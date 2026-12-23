@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-23
+
 - Decompression on x86-64 CPUs with AVX2 and BMI2 is faster on data that compresses little, most of all
   on long-read BAM written at level 1: 1.35 times as fast as 1.1.0 on Nanopore reads and 1.4 times on
   HiFi reads. On long-read BAM written by htslib it is 1.04 to 1.05 times as fast. The decoder's tables
