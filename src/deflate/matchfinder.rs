@@ -1013,7 +1013,8 @@ impl BinaryTrees {
         max_depth: u32,
         matches: &mut Vec<LzMatch>,
     ) {
-        debug_assert!(max_len >= TREES_REQUIRED_BYTES && pos + max_len as usize <= data.len());
+        assert!(max_len >= TREES_REQUIRED_BYTES && pos + max_len as usize <= data.len());
+        assert!(nice_len <= max_len);
         let (hash3, hash4, children) = (&mut self.hash3, &mut self.hash4, &mut self.children);
         let cur = self.window.pos(pos, || {
             rebase(hash3.as_flattened_mut());
@@ -1065,12 +1066,23 @@ impl BinaryTrees {
         let mut len = 0;
         let mut best_len = 3;
         let mut depth = max_depth;
-        loop {
-            let m = self.window.at(node);
+        // A position comes after those in its tree, which are over the cutoff.
+        while let Some(m) = self.window.before(node, pos) {
+            // SAFETY: `m` is before `pos`, there are `max_len` bytes at `pos`, and `len` is below
+            // that: this returns once a length reaches `nice_len`, at most `max_len`. (Recorded
+            // lengths up to `best_len` are below `nice_len` too, or at most 3.)
+            let bytes = |len: u32| unsafe {
+                (
+                    *data.get_unchecked(m + len as usize),
+                    *data.get_unchecked(pos + len as usize),
+                )
+            };
             // The node agrees with `pos` for at least `len` bytes: the shorter of the
             // lower and higher bounds' agreements.
-            if data[m + len as usize] == data[pos + len as usize] {
-                len = lz_extend(data, pos, m, len + 1, max_len);
+            let (mut theirs, mut ours) = bytes(len);
+            if theirs == ours {
+                // SAFETY: as above.
+                len = unsafe { lz_extend_unchecked(data, pos, m, len + 1, max_len) };
                 if !RECORD || len > best_len {
                     if RECORD {
                         best_len = len;
@@ -1086,8 +1098,9 @@ impl BinaryTrees {
                         return;
                     }
                 }
+                (theirs, ours) = bytes(len);
             }
-            if data[m + len as usize] < data[pos + len as usize] {
+            if theirs < ours {
                 self.children[pending_lt] = node;
                 pending_lt = left(node) + 1;
                 node = self.children[pending_lt];
@@ -1102,11 +1115,11 @@ impl BinaryTrees {
             }
             depth -= 1;
             if node <= cutoff || depth == 0 {
-                self.children[pending_lt] = EMPTY;
-                self.children[pending_gt] = EMPTY;
-                return;
+                break;
             }
         }
+        self.children[pending_lt] = EMPTY;
+        self.children[pending_gt] = EMPTY;
     }
 }
 

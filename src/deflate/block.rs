@@ -126,13 +126,9 @@ struct Precode {
 }
 
 /// A position's choice on the near-optimal parser's path: a literal (`len` 1, the literal
-/// above bit 9) or a match (`len`, the offset above bit 9), and the cost from there to the
-/// block's end.
+/// above bit 9) or a match (`len`, the offset above bit 9).
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct OptimumNode {
-    pub(super) cost_to_end: u32,
-    pub(super) item: u32,
-}
+pub(super) struct OptimumNode(pub(super) u32);
 
 pub(super) const OPTIMUM_OFFSET_SHIFT: u32 = 9;
 pub(super) const OPTIMUM_LEN_MASK: u32 = (1 << OPTIMUM_OFFSET_SHIFT) - 1;
@@ -696,7 +692,7 @@ fn write_sequences(w: &mut BitWriter<'_>, tables: &WriteTables, data: &[u8], seq
 fn write_optimum(w: &mut BitWriter<'_>, tables: &WriteTables, len: usize, nodes: &[OptimumNode]) {
     let mut pos = 0;
     while pos < len {
-        let item = nodes[pos].item;
+        let item = nodes[pos].0;
         let (length, offset) = (item & OPTIMUM_LEN_MASK, item >> OPTIMUM_OFFSET_SHIFT);
         if length == 1 {
             let (bits, n) = unpacked(tables.literal[offset as usize & 0xff]);

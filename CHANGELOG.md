@@ -21,6 +21,8 @@
 
   The compressed bytes of these levels now depend on the CPU, as level 1's do. A compressor takes about
   0.6 MB more memory there.
+- Levels 10 and 12 are faster on x86-64 CPUs with AVX2, with the same output: level 12 1.2 to 1.6 times,
+  level 10 1.04 to 1.2 times. The search for the cheapest path takes eight match lengths at a time.
 - Level 2 parses lazily, without 3-byte matches, as levels 3 to 5 do. On Illumina BAM, BCF, VCF and
   program text it is 1.07 to 1.24 times as fast as it was, and 1.6% to 8.2% smaller. A list of random
   words came out 3.5% larger.
