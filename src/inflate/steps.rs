@@ -90,7 +90,7 @@ const NO_OFFSET: u32 = 30;
 /// The offset "symbol" of a [`SPLIT`] entry, in place: its run is the number of extra bits.
 const UNFUSED: u32 = 31 << SYM_SHIFT;
 
-/// The offsets' bases by symbol. The last can't come up in a whole step: [`build`] fuses
+/// The offsets' bases by symbol. The last can't come up in a whole step: [`build()`] fuses
 /// neither 30 nor 31.
 static OFFSET_BASES: [i16; 32] = {
     let mut bases = [-(AHEAD as i16); 32];
