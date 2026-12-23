@@ -221,7 +221,7 @@ cargo run --release --example compress -- compare reads.bam 1
 `branchless`, on by default, decodes with a branch-free decoder on x86-64 CPUs with AVX2 and
 BMI2. On the BAM files measured it is 5–40% faster than zflate's ordinary decoder, which still
 decodes data that compresses more than 8:1, and everything on other CPUs. The results and
-errors are the same. It adds about 22 KB to each `Decompressor`. To leave it out, set
+errors are the same. It adds about 72 KB to each `Decompressor`. To leave it out, set
 `default-features = false`:
 
 ```toml

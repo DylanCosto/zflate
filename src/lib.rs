@@ -8,7 +8,7 @@
 //!
 //! - `branchless` (on by default): on x86-64 CPUs with AVX2 and BMI2, detected at run time,
 //!   data that compresses up to 8:1 is decoded by a branch-free decoder, which is faster on it.
-//!   It adds about 22 KB to each [`Decompressor`]. Elsewhere it has no effect.
+//!   It adds about 72 KB to each [`Decompressor`]. Elsewhere it has no effect.
 //! - `fast-level1` (off by default, experimental): `Compressor::try_new_fast`, which gives the
 //!   bytes that level 1 gives on x86-64 CPUs with AVX2 on every CPU.
 //! - `branchless-always` and `force-portable` are for testing zflate itself.

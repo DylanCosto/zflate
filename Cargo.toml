@@ -19,7 +19,7 @@ default = ["branchless"]
 # on a CPU that has the features.
 force-portable = []
 # On x86-64 CPUs with AVX2 and BMI2, decode data that compresses up to 8:1 with the
-# branch-free decoder. It adds about 22 KB to each `Decompressor`; no effect elsewhere.
+# branch-free decoder. It adds about 72 KB to each `Decompressor`; no effect elsewhere.
 branchless = []
 # Testing only: use it for every stream, also where the ordinary decoder is faster.
 branchless-always = ["branchless"]
